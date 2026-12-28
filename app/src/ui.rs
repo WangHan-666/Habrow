@@ -14,7 +14,10 @@ use windows::{
     core::{HSTRING, PCWSTR, PWSTR, Result, w},
 };
 
-use crate::web::{self, Page};
+use crate::{
+    theme::{self, Look, PAINT, Role, Scene, glyph},
+    web::{self, Page},
+};
 
 const HOME: &str = "https://duckduckgo.com/";
 const SEARCH: &str = "https://duckduckgo.com/?q=%s";
@@ -29,17 +32,27 @@ const SHIELD: u16 = 106;
 const FOCUS_ADDRESS: u16 = 107;
 const NEXT_TAB: u16 = 108;
 const PREVIOUS_TAB: u16 = 109;
+const SELECT_TAB: u16 = 110;
+const CLOSE_THIS_TAB: u16 = 111;
+const MINIMIZE: u16 = 112;
+const MAXIMIZE: u16 = 113;
+const QUIT: u16 = 114;
 
 const ENGINE_READY: u32 = WM_APP + 1;
 
-/// Toolbar buttons left of the address bar, with their width at 96 DPI.
-const BUTTONS: [(u16, PCWSTR, i32); 6] = [
-    (BACK, w!("Back"), 52),
-    (FORWARD, w!("Forward"), 66),
-    (RELOAD, w!("Reload"), 58),
-    (HOME_PAGE, w!("Home"), 52),
-    (NEW_TAB, w!("New tab"), 66),
-    (CLOSE_TAB, w!("Close tab"), 74),
+// Sizes at 96 DPI.
+const STRIP: i32 = 42;
+const BAR: i32 = 46;
+const CAPTION_WIDTH: i32 = 46;
+const TAB_WIDTH: i32 = 240;
+const CLOSE_WIDTH: i32 = 30;
+
+/// Toolbar buttons left of the address bar. The text is the accessible name.
+const TOOLS: [(u16, PCWSTR, &str); 4] = [
+    (BACK, w!("Back"), glyph::BACK),
+    (FORWARD, w!("Forward"), glyph::FORWARD),
+    (RELOAD, w!("Reload"), glyph::RELOAD),
+    (HOME_PAGE, w!("Home"), glyph::HOME),
 ];
 
 struct Popup {
@@ -70,16 +83,25 @@ struct Tab {
     controller: Option<ICoreWebView2Controller>,
     view: Option<ICoreWebView2>,
     popup: Option<Popup>,
+    button: HWND,
+    close: HWND,
+}
+
+impl Tab {
+    fn is_blank(&self) -> bool {
+        self.view.is_none() && self.popup.is_none() && self.page.borrow().url.is_empty()
+    }
 }
 
 struct App {
     window: HWND,
-    tab_strip: HWND,
-    buttons: Vec<HWND>,
+    instance: HINSTANCE,
+    tools: Vec<HWND>,
+    new_tab: HWND,
+    captions: [HWND; 3],
     address: HWND,
+    search: HWND,
     shield: HWND,
-    status: HWND,
-    font: HFONT,
     environment: Option<ICoreWebView2Environment>,
     tabs: Vec<Tab>,
     active: usize,
@@ -87,7 +109,6 @@ struct App {
     data_dir: PathBuf,
     engines: mpsc::Receiver<Blocker>,
     shown_address: String,
-    shown_status: String,
 }
 
 thread_local! {
@@ -204,9 +225,8 @@ pub fn set_loading(tab: u64, loading: bool) {
 
 pub fn set_title(tab: u64, title: String) {
     with(|app| {
-        if let Some(index) = app.tabs.iter().position(|t| t.id == tab) {
-            app.tabs[index].title = title;
-            app.label_tab(index, TCM_SETITEMW);
+        if let Some(t) = app.tabs.iter_mut().find(|t| t.id == tab) {
+            t.title = title;
             app.refresh();
         }
     });
@@ -232,31 +252,33 @@ impl App {
         value * unsafe { GetDpiForWindow(self.window) } as i32 / 96
     }
 
-    fn label_tab(&self, index: usize, message: u32) {
-        let title = &self.tabs[index].title;
-        let short: String = title.chars().take(24).collect();
-        let mut wide: Vec<u16> = short.encode_utf16().chain([0]).collect();
-        let item = TCITEMW { mask: TCIF_TEXT, pszText: PWSTR(wide.as_mut_ptr()), ..Default::default() };
-        unsafe {
-            SendMessageW(
-                self.tab_strip,
-                message,
-                Some(WPARAM(index)),
-                Some(LPARAM(&item as *const _ as isize)),
-            );
-        }
+    fn child(&self, class: PCWSTR, text: PCWSTR, style: u32, id: u16) -> Result<HWND> {
+        create_child(self.window, self.instance, class, text, style, id)
     }
 
-    /// An empty `url` opens a blank tab that costs no WebView2 until it is used.
+    /// An empty `url` opens the new tab page, which costs no WebView2 until it is used.
     fn new_tab(&mut self, url: String, popup: Option<Popup>) {
+        let style = WS_TABSTOP.0 | BS_PUSHBUTTON as u32;
+        let buttons = (
+            self.child(w!("BUTTON"), w!("New tab"), style, SELECT_TAB),
+            self.child(w!("BUTTON"), w!("Close tab"), style, CLOSE_THIS_TAB),
+        );
+        let (button, close) = match buttons {
+            (Ok(button), Ok(close)) => (button, close),
+            _ => {
+                if let Some(popup) = popup {
+                    popup.finish(None);
+                }
+                return;
+            }
+        };
         self.next_id += 1;
-        let tab = Tab { id: self.next_id, title: "New tab".into(), popup, ..Default::default() };
-        let blank = url.is_empty() && tab.popup.is_none();
+        let tab =
+            Tab { id: self.next_id, title: "New tab".into(), popup, button, close, ..Default::default() };
         tab.page.borrow_mut().url = url;
+        let blank = tab.is_blank();
         self.tabs.push(tab);
-        let index = self.tabs.len() - 1;
-        self.label_tab(index, TCM_INSERTITEMW);
-        self.activate(index);
+        self.activate(self.tabs.len() - 1);
         if blank {
             self.focus_address();
         }
@@ -270,7 +292,10 @@ impl App {
         if let Some(controller) = tab.controller {
             let _ = unsafe { controller.Close() };
         }
-        unsafe { SendMessageW(self.tab_strip, TCM_DELETEITEM, Some(WPARAM(index)), None) };
+        for button in [tab.button, tab.close] {
+            PAINT.with_borrow_mut(|p| p.looks.remove(&(button.0 as isize)));
+            let _ = unsafe { DestroyWindow(button) };
+        }
         if self.tabs.is_empty() {
             let _ = unsafe { PostMessageW(Some(self.window), WM_CLOSE, WPARAM(0), LPARAM(0)) };
             return;
@@ -281,15 +306,16 @@ impl App {
 
     fn activate(&mut self, index: usize) {
         self.active = index;
-        unsafe { SendMessageW(self.tab_strip, TCM_SETCURSEL, Some(WPARAM(index)), None) };
         for (i, tab) in self.tabs.iter().enumerate() {
             if let Some(controller) = &tab.controller {
                 let _ = unsafe { controller.SetIsVisible(i == index) };
             }
         }
+        self.shown_address.clear();
+        let _ = unsafe { SetWindowTextW(self.address, w!("")) };
+        let _ = unsafe { SetWindowTextW(self.search, w!("")) };
         self.layout();
         self.ensure_view();
-        self.shown_address.clear();
         self.refresh();
         self.focus_page();
     }
@@ -317,6 +343,9 @@ impl App {
             None => {
                 tab.page.borrow_mut().url = url;
                 self.ensure_view();
+                // Hides the new tab page.
+                self.layout();
+                self.refresh();
             }
         }
         self.focus_page();
@@ -335,37 +364,129 @@ impl App {
         }
     }
 
-    fn submit_address(&mut self) {
+    fn submit(&mut self, from: HWND) {
         let mut buffer = [0u16; 4096];
-        let length = unsafe { GetWindowTextW(self.address, &mut buffer) } as usize;
+        let length = unsafe { GetWindowTextW(from, &mut buffer) } as usize;
         if let Some(url) = omnibox::resolve(&String::from_utf16_lossy(&buffer[..length]), SEARCH) {
             self.navigate(url);
         }
     }
 
+    /// Places every control. Recomputed as a whole: it is a handful of windows.
     fn layout(&self) {
         let mut area = RECT::default();
         if unsafe { GetClientRect(self.window, &mut area) }.is_err() {
             return;
         }
         let (width, height) = (area.right, area.bottom);
-        let (tabs, bar, status, gap) = (self.scale(28), self.scale(32), self.scale(22), self.scale(4));
+        let px = |v| self.scale(v);
+        let (strip, bar) = (px(STRIP), px(BAR));
         let place = |control: HWND, x: i32, y: i32, w: i32, h: i32| {
-            let _ = unsafe { MoveWindow(control, x, y, w.max(0), h, true) };
+            let _ = unsafe { MoveWindow(control, x, y, w.max(0), h.max(0), true) };
         };
-        place(self.tab_strip, 0, 0, width, tabs);
-        let mut x = gap;
-        for (button, (_, _, size)) in self.buttons.iter().zip(BUTTONS) {
-            place(*button, x, tabs + gap, self.scale(size), bar - gap);
-            x += self.scale(size) + gap;
+
+        let caption = px(CAPTION_WIDTH);
+        for (i, button) in self.captions.iter().enumerate() {
+            place(*button, width - caption * (3 - i as i32), 0, caption, px(32));
         }
-        let shield = self.scale(110);
-        place(self.address, x, tabs + gap, width - x - shield - gap * 2, bar - gap);
-        place(self.shield, width - shield - gap, tabs + gap, shield, bar - gap);
-        place(self.status, gap, height - status, width - gap, status);
+        // Tabs shrink to fit, leaving room for "+" and a strip to drag the window by.
+        let count = self.tabs.len().max(1) as i32;
+        let space = width - caption * 3 - px(8 + 36 + 60);
+        let tab_width = (space / count).min(px(TAB_WIDTH)).max(px(CLOSE_WIDTH + 8));
+        let close = px(CLOSE_WIDTH);
+        let top = px(8);
+        let mut x = px(8);
+        for tab in &self.tabs {
+            place(tab.button, x, top, tab_width - close - px(1), strip - top);
+            place(tab.close, x + tab_width - close - px(1), top, close, strip - top);
+            x += tab_width;
+        }
+        place(self.new_tab, x + px(4), px(11), px(28), px(28));
+
+        let y = strip + px(7);
+        let size = px(32);
+        let mut x = px(8);
+        for button in &self.tools {
+            place(*button, x, y, size, size);
+            x += size + px(2);
+        }
+        let pill =
+            RECT { left: x + px(6), top: strip + px(6), right: width - px(14), bottom: strip + px(40) };
+
+        let blank = self.tabs.get(self.active).is_some_and(Tab::is_blank);
+        let secure = self.security().1;
+        let start = pill.left + if secure.is_empty() { px(38) } else { px(118) };
+        let shield = px(72);
+        place(self.address, start, pill.top + px(7), pill.right - shield - start - px(8), px(20));
+        place(self.shield, pill.right - shield - px(4), pill.top + px(3), shield, px(28));
+
+        let top = strip + bar;
+        let search_width = (width - px(80)).min(px(584)).max(px(200));
+        let middle = top + (height - top) / 2;
+        let search_pill = RECT {
+            left: (width - search_width) / 2,
+            top: middle - px(40),
+            right: (width + search_width) / 2,
+            bottom: middle + px(6),
+        };
+        place(
+            self.search,
+            search_pill.left + px(48),
+            search_pill.top + px(13),
+            search_width - px(66),
+            px(20),
+        );
+        let _ = unsafe { ShowWindow(self.search, if blank { SW_SHOW } else { SW_HIDE }) };
+
+        PAINT.with_borrow_mut(|p| {
+            p.scene.strip_height = strip;
+            p.scene.bar_height = bar;
+            p.scene.pill = pill;
+            p.scene.new_tab = blank;
+            p.scene.search_pill = search_pill;
+            p.scene.title = RECT {
+                left: 0,
+                top: search_pill.top - px(110),
+                right: width,
+                bottom: search_pill.top - px(28),
+            };
+        });
         if let Some(controller) = self.tabs.get(self.active).and_then(|t| t.controller.as_ref()) {
-            let bounds = RECT { left: 0, top: tabs + bar + gap, right: width, bottom: height - status };
+            let bounds = RECT { left: 0, top, right: width, bottom: height };
             let _ = unsafe { controller.SetBounds(bounds) };
+        }
+        self.invalidate();
+    }
+
+    fn invalidate(&self) {
+        let flags = RDW_INVALIDATE | RDW_ALLCHILDREN;
+        let _ = unsafe { RedrawWindow(Some(self.window), None, None, flags) };
+    }
+
+    /// Glyph and label describing the connection of the active page.
+    fn security(&self) -> (&'static str, &'static str) {
+        let url = self.tabs.get(self.active).map(|t| t.page.borrow().url.clone()).unwrap_or_default();
+        if url.starts_with("https://") {
+            (glyph::LOCK, "")
+        } else if url.starts_with("http://") {
+            (glyph::WARNING, "Not secure")
+        } else {
+            (glyph::SEARCH, "")
+        }
+    }
+
+    /// Updates a button's picture and accessible name. Repaints only on change.
+    fn look(&self, control: HWND, role: Role, shown: &str, name: &str) {
+        let key = control.0 as isize;
+        let same =
+            PAINT.with_borrow(|p| p.looks.get(&key).is_some_and(|l| l.role == role && l.text == shown));
+        if same {
+            return;
+        }
+        PAINT.with_borrow_mut(|p| p.looks.insert(key, Look { role, text: shown.to_string() }));
+        unsafe {
+            let _ = SetWindowTextW(control, &HSTRING::from(name));
+            let _ = InvalidateRect(Some(control), None, false);
         }
     }
 
@@ -373,44 +494,78 @@ impl App {
         let Some(tab) = self.tabs.get(self.active) else { return };
         let url = tab.page.borrow().url.clone();
         // Only on change, so typing in the address bar is not overwritten.
-        if url != self.shown_address || url.is_empty() {
+        if url != self.shown_address {
             let shown = if url == "about:blank" { "" } else { &url };
-            if url != self.shown_address {
-                let _ = unsafe { SetWindowTextW(self.address, &HSTRING::from(shown)) };
-                self.shown_address = url.clone();
-            }
+            let _ = unsafe { SetWindowTextW(self.address, &HSTRING::from(shown)) };
+            self.shown_address = url.clone();
+            // The label in front of the address may have changed width.
+            self.layout();
         }
+        let Some(tab) = self.tabs.get(self.active) else { return };
         let (back, forward) = tab.view.as_ref().map_or((false, false), web::can_go);
         unsafe {
-            let _ = EnableWindow(self.buttons[0], back);
-            let _ = EnableWindow(self.buttons[1], forward);
-            let _ = SetWindowTextW(self.buttons[2], if tab.loading { w!("Stop") } else { w!("Reload") });
+            for (button, enabled) in [(self.tools[0], back), (self.tools[1], forward)] {
+                if IsWindowEnabled(button).as_bool() != enabled {
+                    let _ = EnableWindow(button, enabled);
+                }
+            }
             let _ = SetWindowTextW(self.window, &HSTRING::from(format!("{} - Habrow", tab.title)));
         }
+        for (button, (id, _, picture)) in self.tools.iter().zip(TOOLS) {
+            let (picture, name) = match id {
+                RELOAD if tab.loading => (glyph::STOP, "Stop"),
+                RELOAD => (picture, "Reload"),
+                BACK => (picture, "Back"),
+                FORWARD => (picture, "Forward"),
+                _ => (picture, "Home"),
+            };
+            self.look(*button, Role::Tool, picture, name);
+        }
+        for (i, tab) in self.tabs.iter().enumerate() {
+            let active = i == self.active;
+            self.look(tab.button, Role::Tab { active }, &tab.title, &tab.title);
+            self.look(tab.close, Role::TabClose { active }, glyph::CLOSE, "Close tab");
+        }
+        let zoomed = unsafe { IsZoomed(self.window) }.as_bool();
+        let maximize = if zoomed { (glyph::RESTORE, "Restore") } else { (glyph::MAXIMIZE, "Maximize") };
+        self.look(self.new_tab, Role::Strip, glyph::ADD, "New tab");
+        self.look(self.captions[0], Role::Caption, glyph::MINIMIZE, "Minimize");
+        self.look(self.captions[1], Role::Caption, maximize.0, maximize.1);
+        self.look(self.captions[2], Role::CaptionClose, glyph::CLOSE, "Close");
         self.refresh_status();
     }
 
+    /// The parts that change while a page runs: counter and loading line.
     fn refresh_status(&mut self) {
         let Some(tab) = self.tabs.get(self.active) else { return };
         let page = tab.page.borrow();
-        let secure = if page.url.starts_with("https://") {
-            "HTTPS"
-        } else if page.url.starts_with("http://") {
-            "Not secure"
-        } else {
-            ""
-        };
-        let adblock = BLOCKER.with_borrow(|b| match b {
-            None => "Adblock: loading".to_string(),
-            Some(b) if b.site_allowed(&page.url) => "Adblock off for this site".to_string(),
-            Some(b) => format!("Blocked: {} on this page, {} total", page.blocked, b.stats.blocked),
+        let (count, name) = BLOCKER.with_borrow(|b| match b {
+            None => ("...".to_string(), "Adblock loading".to_string()),
+            Some(b) if b.site_allowed(&page.url) => {
+                ("Off".to_string(), "Adblock off for this site. Turn on".to_string())
+            }
+            Some(_) => (
+                page.blocked.to_string(),
+                format!("Adblock on, {} blocked on this page. Turn off for this site", page.blocked),
+            ),
         });
-        let loading = if tab.loading { "Loading...  " } else { "" };
-        let status = format!("{loading}{secure}   {adblock}");
+        let total = BLOCKER.with_borrow(|b| b.as_ref().map(|b| b.stats.blocked));
         drop(page);
-        if status != self.shown_status {
-            let _ = unsafe { SetWindowTextW(self.status, &HSTRING::from(&status)) };
-            self.shown_status = status;
+        let loading = tab.loading;
+        let security = self.security();
+        let subtitle = match total {
+            None => "Preparing the ad blocker...".to_string(),
+            Some(total) => format!("{total} ads and trackers blocked in this session"),
+        };
+        self.look(self.shield, Role::Shield, &count, &name);
+        let changed = PAINT.with_borrow_mut(|p| {
+            let next = Scene { loading, security, subtitle, ..p.scene.clone() };
+            let changed = next != p.scene;
+            p.scene = next;
+            changed
+        });
+        if changed {
+            let _ = unsafe { InvalidateRect(Some(self.window), None, false) };
         }
     }
 
@@ -441,7 +596,7 @@ impl App {
         });
         if changed {
             self.save_allowlist(&host);
-            self.command(RELOAD);
+            self.command(RELOAD, HWND::default());
         }
     }
 
@@ -459,8 +614,28 @@ impl App {
         }
     }
 
-    fn command(&mut self, command: u16) {
+    fn command(&mut self, command: u16, control: HWND) {
         match command {
+            SELECT_TAB => {
+                if let Some(index) = self.tabs.iter().position(|t| t.button == control) {
+                    self.activate(index);
+                }
+            }
+            CLOSE_THIS_TAB => {
+                if let Some(index) = self.tabs.iter().position(|t| t.close == control) {
+                    self.close_tab(index);
+                }
+            }
+            MINIMIZE => {
+                let _ = unsafe { ShowWindow(self.window, SW_MINIMIZE) };
+            }
+            MAXIMIZE => {
+                let zoomed = unsafe { IsZoomed(self.window) }.as_bool();
+                let _ = unsafe { ShowWindow(self.window, if zoomed { SW_RESTORE } else { SW_MAXIMIZE }) };
+            }
+            QUIT => {
+                let _ = unsafe { PostMessageW(Some(self.window), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+            }
             NEW_TAB => self.new_tab(String::new(), None),
             CLOSE_TAB => self.close_tab(self.active),
             HOME_PAGE => self.navigate(HOME.into()),
@@ -505,8 +680,82 @@ fn read_allowlist(data_dir: &std::path::Path) -> Vec<String> {
     text.lines().map(str::to_string).filter(|l| !l.is_empty()).collect()
 }
 
+fn create_child(
+    parent: HWND,
+    instance: HINSTANCE,
+    class: PCWSTR,
+    text: PCWSTR,
+    style: u32,
+    id: u16,
+) -> Result<HWND> {
+    unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE::default(),
+            class,
+            text,
+            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(style),
+            0,
+            0,
+            0,
+            0,
+            Some(parent),
+            Some(HMENU(id as usize as *mut _)),
+            Some(instance),
+            None,
+        )
+    }
+}
+
+/// Height of the invisible resize border.
+fn frame_height(window: HWND) -> i32 {
+    unsafe {
+        let dpi = GetDpiForWindow(window);
+        GetSystemMetricsForDpi(SM_CYSIZEFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi)
+    }
+}
+
 extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match message {
+        // Removes the title bar, so tabs can live there, but keeps the resize borders.
+        WM_NCCALCSIZE if wparam.0 != 0 => {
+            // SAFETY: with a nonzero wparam, lparam points to NCCALCSIZE_PARAMS.
+            let params = unsafe { &mut *(lparam.0 as *mut NCCALCSIZE_PARAMS) };
+            let top = params.rgrc[0].top;
+            let result = unsafe { DefWindowProcW(window, message, wparam, lparam) };
+            let zoomed = unsafe { IsZoomed(window) }.as_bool();
+            // A maximized window hangs over the screen edge by the border size.
+            params.rgrc[0].top = top + if zoomed { frame_height(window) } else { 0 };
+            return result;
+        }
+        WM_NCHITTEST => {
+            let hit = unsafe { DefWindowProcW(window, message, wparam, lparam) };
+            if hit.0 != HTCLIENT as isize {
+                return hit;
+            }
+            let mut point = POINT { x: lparam.0 as i16 as i32, y: (lparam.0 >> 16) as i16 as i32 };
+            let _ = unsafe { ScreenToClient(window, &mut point) };
+            let strip = PAINT.with_borrow(|p| p.scene.strip_height);
+            if !unsafe { IsZoomed(window) }.as_bool() && point.y < frame_height(window) {
+                return LRESULT(HTTOP as isize);
+            }
+            if point.y < strip {
+                return LRESULT(HTCAPTION as isize);
+            }
+            return hit;
+        }
+        WM_ERASEBKGND => return LRESULT(1),
+        WM_PAINT => unsafe {
+            let mut paint = PAINTSTRUCT::default();
+            let dc = BeginPaint(window, &mut paint);
+            let mut client = RECT::default();
+            if GetClientRect(window, &mut client).is_ok() {
+                theme::paint_window(client, dc);
+            }
+            let _ = EndPaint(window, &paint);
+        },
+        WM_CTLCOLOREDIT => {
+            return LRESULT(theme::edit_colors(HDC(wparam.0 as *mut _)).0 as isize);
+        }
         WM_SIZE => {
             with(|app| {
                 let minimized = wparam.0 == SIZE_MINIMIZED as usize;
@@ -515,6 +764,7 @@ extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM, lpara
                 }
                 if !minimized {
                     app.layout();
+                    app.refresh();
                 }
             });
         }
@@ -532,19 +782,18 @@ extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM, lpara
             // Controls report other notifications, such as edit changes, here too.
             let id = wparam.0 as u16;
             if (wparam.0 >> 16) as u32 == BN_CLICKED && id >= BACK {
-                with(|app| app.command(id));
+                with(|app| app.command(id, HWND(lparam.0 as *mut _)));
             }
         }
         WM_NOTIFY => {
             // SAFETY: for WM_NOTIFY, lparam points to an NMHDR for the duration of the call.
             let header = unsafe { &*(lparam.0 as *const NMHDR) };
-            if header.code == TCN_SELCHANGE {
-                with(|app| {
-                    let index = unsafe { SendMessageW(app.tab_strip, TCM_GETCURSEL, None, None) }.0;
-                    if index >= 0 {
-                        app.activate(index as usize);
-                    }
-                });
+            if header.code == NM_CUSTOMDRAW {
+                // SAFETY: NM_CUSTOMDRAW from a button carries an NMCUSTOMDRAW.
+                let draw = unsafe { &*(lparam.0 as *const NMCUSTOMDRAW) };
+                if draw.dwDrawStage == CDDS_PREPAINT && theme::draw_button(draw) {
+                    return LRESULT(CDRF_SKIPDEFAULT as isize);
+                }
             }
         }
         // Batches counter updates instead of repainting on every request.
@@ -554,13 +803,21 @@ extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM, lpara
         ENGINE_READY => {
             with(App::engine_ready);
         }
+        WM_SETTINGCHANGE => {
+            theme::apply_system_theme(window);
+            with(|app| app.invalidate());
+        }
         WM_DPICHANGED => {
+            apply_fonts(window);
             // SAFETY: lparam is the suggested window rectangle.
             let r = unsafe { *(lparam.0 as *const RECT) };
             let _ = unsafe {
                 SetWindowPos(window, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER)
             };
-            with(App::apply_font);
+            with(|app| {
+                app.set_edit_fonts();
+                app.layout();
+            });
         }
         WM_DESTROY => unsafe { PostQuitMessage(0) },
         _ => return unsafe { DefWindowProcW(window, message, wparam, lparam) },
@@ -568,33 +825,16 @@ extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM, lpara
     LRESULT(0)
 }
 
+fn apply_fonts(window: HWND) {
+    theme::set_dpi(unsafe { GetDpiForWindow(window) } as i32);
+}
+
 impl App {
-    fn apply_font(&mut self) {
-        unsafe {
-            let font = CreateFontW(
-                -self.scale(14),
-                0,
-                0,
-                0,
-                FW_NORMAL.0 as i32,
-                0,
-                0,
-                0,
-                DEFAULT_CHARSET,
-                OUT_DEFAULT_PRECIS,
-                CLIP_DEFAULT_PRECIS,
-                CLEARTYPE_QUALITY,
-                0,
-                w!("Segoe UI"),
-            );
-            let controls = [self.tab_strip, self.address, self.shield, self.status];
-            for control in controls.iter().chain(&self.buttons) {
-                SendMessageW(*control, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
-            }
-            let _ = DeleteObject(self.font.into());
-            self.font = font;
+    fn set_edit_fonts(&self) {
+        let font = PAINT.with_borrow(|p| p.fonts.field);
+        for edit in [self.address, self.search] {
+            unsafe { SendMessageW(edit, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1))) };
         }
-        self.layout();
     }
 }
 
@@ -609,16 +849,16 @@ pub fn run() -> Result<()> {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
         let classes = INITCOMMONCONTROLSEX {
             dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
-            dwICC: ICC_TAB_CLASSES | ICC_STANDARD_CLASSES,
+            dwICC: ICC_STANDARD_CLASSES,
         };
         let _ = InitCommonControlsEx(&classes);
+        theme::start();
 
         let instance: HINSTANCE = GetModuleHandleW(None)?.into();
         let class = WNDCLASSW {
             lpfnWndProc: Some(window_proc),
             hInstance: instance,
             hCursor: LoadCursorW(None, IDC_ARROW)?,
-            hbrBackground: HBRUSH((COLOR_BTNFACE.0 + 1) as usize as *mut _),
             lpszClassName: w!("HabrowWindow"),
             ..Default::default()
         };
@@ -639,35 +879,31 @@ pub fn run() -> Result<()> {
             Some(instance),
             None,
         )?;
+        theme::apply_system_theme(window);
+        apply_fonts(window);
+
         let child = |class: PCWSTR, text: PCWSTR, style: u32, id: u16| {
-            CreateWindowExW(
-                WINDOW_EX_STYLE::default(),
-                class,
-                text,
-                WS_CHILD | WS_VISIBLE | WINDOW_STYLE(style),
-                0,
-                0,
-                0,
-                0,
-                Some(window),
-                Some(HMENU(id as usize as *mut _)),
-                Some(instance),
-                None,
-            )
+            create_child(window, instance, class, text, style, id)
         };
         let button = WS_TABSTOP.0 | BS_PUSHBUTTON as u32;
-        let buttons = BUTTONS
+        let edit = WS_TABSTOP.0 | ES_AUTOHSCROLL as u32;
+        let tools = TOOLS
             .iter()
-            .map(|(id, text, _)| child(w!("BUTTON"), *text, button, *id))
+            .map(|(id, name, _)| child(w!("BUTTON"), *name, button, *id))
             .collect::<Result<Vec<_>>>()?;
         let app = App {
             window,
-            tab_strip: child(w!("SysTabControl32"), w!(""), TCS_FOCUSNEVER, 0)?,
-            buttons,
-            address: child(w!("EDIT"), w!(""), WS_TABSTOP.0 | WS_BORDER.0 | ES_AUTOHSCROLL as u32, 0)?,
-            shield: child(w!("BUTTON"), w!("Adblock: site"), button, SHIELD)?,
-            status: child(w!("STATIC"), w!(""), 0, 0)?,
-            font: HFONT::default(),
+            instance,
+            tools,
+            new_tab: child(w!("BUTTON"), w!("New tab"), button, NEW_TAB)?,
+            captions: [
+                child(w!("BUTTON"), w!("Minimize"), button, MINIMIZE)?,
+                child(w!("BUTTON"), w!("Maximize"), button, MAXIMIZE)?,
+                child(w!("BUTTON"), w!("Close"), button, QUIT)?,
+            ],
+            address: child(w!("EDIT"), w!(""), edit, 0)?,
+            search: child(w!("EDIT"), w!(""), edit, 0)?,
+            shield: child(w!("BUTTON"), w!("Adblock"), button, SHIELD)?,
             environment: None,
             tabs: Vec::new(),
             active: 0,
@@ -675,16 +911,20 @@ pub fn run() -> Result<()> {
             data_dir: data_dir.clone(),
             engines,
             shown_address: String::new(),
-            shown_status: String::new(),
         };
-        let address = app.address;
+        app.set_edit_fonts();
+        for (edit, hint) in [(app.address, w!("Search or type a URL")), (app.search, w!("Search the web"))] {
+            SendMessageW(edit, EM_SETCUEBANNER, Some(WPARAM(1)), Some(LPARAM(hint.as_ptr() as isize)));
+        }
+        let (address, search) = (app.address, app.search);
         APP.set(Some(app));
-        with(App::apply_font);
+        // Re-runs WM_NCCALCSIZE now that the window exists.
+        SetWindowPos(window, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER)?;
 
         // The window is visible before WebView2 or the filter lists are loaded.
         let _ = ShowWindow(window, SW_SHOWDEFAULT);
         let start = std::env::args().nth(1).and_then(|a| omnibox::resolve(&a, SEARCH));
-        with(|app| app.new_tab(start.unwrap_or_else(|| HOME.into()), None));
+        with(|app| app.new_tab(start.unwrap_or_default(), None));
         SetTimer(Some(window), 1, 500, None);
 
         let target = window.0 as isize;
@@ -702,8 +942,9 @@ pub fn run() -> Result<()> {
         let mut message = MSG::default();
         while GetMessageW(&mut message, None, 0, 0).as_bool() {
             if message.message == WM_KEYDOWN || message.message == WM_SYSKEYDOWN {
-                if message.hwnd == address && message.wParam.0 == VK_RETURN.0 as usize {
-                    with(App::submit_address);
+                let in_edit = message.hwnd == address || message.hwnd == search;
+                if in_edit && message.wParam.0 == VK_RETURN.0 as usize {
+                    with(|app| app.submit(message.hwnd));
                     continue;
                 }
                 if shortcut(message.wParam.0 as u16) {

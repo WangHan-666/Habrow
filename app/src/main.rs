@@ -3,6 +3,8 @@
 #[cfg(windows)]
 mod filters;
 #[cfg(windows)]
+mod theme;
+#[cfg(windows)]
 mod ui;
 #[cfg(windows)]
 mod web;

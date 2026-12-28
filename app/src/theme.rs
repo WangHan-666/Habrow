@@ -1,0 +1,423 @@
+//! Colours, fonts and drawing. Paint state is kept apart from the browser state
+//! because Windows can ask for a repaint in the middle of a state change.
+
+use std::{cell::RefCell, collections::HashMap};
+
+use windows::{
+    Win32::{
+        Foundation::*,
+        Graphics::{Dwm::*, Gdi::*, GdiPlus::*},
+        System::Registry::*,
+        UI::Controls::*,
+    },
+    core::w,
+};
+
+/// Segoe MDL2 Assets code points, present on Windows 10 and 11.
+pub mod glyph {
+    pub const BACK: &str = "\u{E72B}";
+    pub const FORWARD: &str = "\u{E72A}";
+    pub const RELOAD: &str = "\u{E72C}";
+    pub const STOP: &str = "\u{E711}";
+    pub const HOME: &str = "\u{E80F}";
+    pub const ADD: &str = "\u{E710}";
+    pub const CLOSE: &str = "\u{E8BB}";
+    pub const MINIMIZE: &str = "\u{E921}";
+    pub const MAXIMIZE: &str = "\u{E922}";
+    pub const RESTORE: &str = "\u{E923}";
+    pub const SHIELD: &str = "\u{EA18}";
+    pub const LOCK: &str = "\u{E72E}";
+    pub const WARNING: &str = "\u{E7BA}";
+    pub const SEARCH: &str = "\u{E721}";
+}
+
+/// Colours are 0xRRGGBB.
+#[derive(Clone, Copy)]
+pub struct Palette {
+    pub dark: bool,
+    pub strip: u32,
+    pub bar: u32,
+    pub field: u32,
+    pub page: u32,
+    pub text: u32,
+    pub muted: u32,
+    pub faint: u32,
+    pub hover: u32,
+    pub pressed: u32,
+    pub accent: u32,
+}
+
+const LIGHT: Palette = Palette {
+    dark: false,
+    strip: 0xDEE1E6,
+    bar: 0xFFFFFF,
+    field: 0xF1F3F4,
+    page: 0xFFFFFF,
+    text: 0x202124,
+    muted: 0x5F6368,
+    faint: 0xBDC1C6,
+    hover: 0xE8EAED,
+    pressed: 0xCDD0D5,
+    accent: 0x1A73E8,
+};
+
+const DARK: Palette = Palette {
+    dark: true,
+    strip: 0x202124,
+    bar: 0x35363A,
+    field: 0x202124,
+    page: 0x202124,
+    text: 0xE8EAED,
+    muted: 0x9AA0A6,
+    faint: 0x5F6368,
+    hover: 0x48494D,
+    pressed: 0x5A5B60,
+    accent: 0x8AB4F8,
+};
+
+#[derive(Clone, Copy, Default)]
+pub struct Fonts {
+    pub ui: HFONT,
+    pub field: HFONT,
+    pub icon: HFONT,
+    pub small_icon: HFONT,
+    pub title: HFONT,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Role {
+    /// Round icon button on the toolbar.
+    Tool,
+    /// Icon button on the tab strip.
+    Strip,
+    Caption,
+    CaptionClose,
+    Tab {
+        active: bool,
+    },
+    TabClose {
+        active: bool,
+    },
+    Shield,
+}
+
+#[derive(Clone)]
+pub struct Look {
+    pub role: Role,
+    pub text: String,
+}
+
+/// What the window itself paints, behind the controls.
+#[derive(Clone, Default, PartialEq)]
+pub struct Scene {
+    pub strip_height: i32,
+    pub bar_height: i32,
+    pub pill: RECT,
+    pub loading: bool,
+    /// Glyph and label at the start of the address bar.
+    pub security: (&'static str, &'static str),
+    pub new_tab: bool,
+    pub search_pill: RECT,
+    pub title: RECT,
+    pub subtitle: String,
+}
+
+pub struct Paint {
+    pub palette: Palette,
+    pub fonts: Fonts,
+    pub dpi: i32,
+    pub looks: HashMap<isize, Look>,
+    pub scene: Scene,
+    field_brush: HBRUSH,
+}
+
+thread_local! {
+    pub static PAINT: RefCell<Paint> = RefCell::new(Paint {
+        palette: LIGHT,
+        fonts: Fonts::default(),
+        dpi: 96,
+        looks: HashMap::new(),
+        scene: Scene::default(),
+        field_brush: HBRUSH::default(),
+    });
+}
+
+pub fn start() {
+    let input = GdiplusStartupInput { GdiplusVersion: 1, ..Default::default() };
+    let mut token = 0;
+    // Without GDI+ only the rounded shapes are missing. It lives as long as the process.
+    let _ = unsafe { GdiplusStartup(&mut token, &input, std::ptr::null_mut()) };
+}
+
+fn system_is_dark() -> bool {
+    let mut light = 1u32;
+    let mut size = size_of::<u32>() as u32;
+    let result = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+            w!("AppsUseLightTheme"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&mut light as *mut u32).cast()),
+            Some(&mut size),
+        )
+    };
+    result == ERROR_SUCCESS && light == 0
+}
+
+/// Follows the Windows light or dark app setting.
+pub fn apply_system_theme(window: HWND) {
+    let dark = system_is_dark();
+    PAINT.with_borrow_mut(|p| {
+        p.palette = if dark { DARK } else { LIGHT };
+        unsafe {
+            let _ = DeleteObject(p.field_brush.into());
+            p.field_brush = CreateSolidBrush(color(p.palette.field));
+        }
+    });
+    let value = windows::core::BOOL::from(dark);
+    let _ = unsafe {
+        DwmSetWindowAttribute(
+            window,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            (&value as *const windows::core::BOOL).cast(),
+            size_of_val(&value) as u32,
+        )
+    };
+}
+
+fn font(height: i32, face: windows::core::PCWSTR) -> HFONT {
+    unsafe {
+        CreateFontW(
+            -height,
+            0,
+            0,
+            0,
+            FW_NORMAL.0 as i32,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS,
+            CLIP_DEFAULT_PRECIS,
+            CLEARTYPE_QUALITY,
+            0,
+            face,
+        )
+    }
+}
+
+pub fn set_dpi(dpi: i32) -> Fonts {
+    let px = |v: i32| v * dpi / 96;
+    let fonts = Fonts {
+        ui: font(px(13), w!("Segoe UI")),
+        field: font(px(15), w!("Segoe UI")),
+        icon: font(px(15), w!("Segoe MDL2 Assets")),
+        small_icon: font(px(10), w!("Segoe MDL2 Assets")),
+        title: font(px(56), w!("Segoe UI")),
+    };
+    PAINT.with_borrow_mut(|p| {
+        let old = std::mem::replace(&mut p.fonts, fonts);
+        p.dpi = dpi;
+        for f in [old.ui, old.field, old.icon, old.small_icon, old.title] {
+            let _ = unsafe { DeleteObject(f.into()) };
+        }
+    });
+    fonts
+}
+
+fn color(rgb: u32) -> COLORREF {
+    COLORREF((rgb >> 16) | (rgb & 0xFF00) | ((rgb & 0xFF) << 16))
+}
+
+fn fill(dc: HDC, area: RECT, rgb: u32) {
+    unsafe {
+        let brush = CreateSolidBrush(color(rgb));
+        FillRect(dc, &area, brush);
+        let _ = DeleteObject(brush.into());
+    }
+}
+
+/// Antialiased rounded rectangle. `bottom` rounds the lower corners too.
+fn round(dc: HDC, r: RECT, radius: i32, rgb: u32, bottom: bool) {
+    let (w, h) = (r.right - r.left, r.bottom - r.top);
+    let d = (radius * 2).min(w).min(h).max(1);
+    unsafe {
+        let mut graphics = std::ptr::null_mut();
+        if GdipCreateFromHDC(dc, &mut graphics) != Ok {
+            return;
+        }
+        let _ = GdipSetSmoothingMode(graphics, SmoothingModeAntiAlias);
+        let mut path = std::ptr::null_mut();
+        let mut brush = std::ptr::null_mut();
+        let _ = GdipCreatePath(FillModeAlternate, &mut path);
+        let _ = GdipCreateSolidFill(0xFF00_0000 | rgb, &mut brush);
+        let _ = GdipAddPathArcI(path, r.left, r.top, d, d, 180.0, 90.0);
+        let _ = GdipAddPathArcI(path, r.right - d, r.top, d, d, 270.0, 90.0);
+        if bottom {
+            let _ = GdipAddPathArcI(path, r.right - d, r.bottom - d, d, d, 0.0, 90.0);
+            let _ = GdipAddPathArcI(path, r.left, r.bottom - d, d, d, 90.0, 90.0);
+        } else {
+            let _ = GdipAddPathArcI(path, r.right - 1, r.bottom - 1, 1, 1, 0.0, 90.0);
+            let _ = GdipAddPathArcI(path, r.left, r.bottom - 1, 1, 1, 90.0, 90.0);
+        }
+        let _ = GdipFillPath(graphics, brush.cast(), path);
+        let _ = GdipDeleteBrush(brush.cast());
+        let _ = GdipDeletePath(path);
+        let _ = GdipDeleteGraphics(graphics);
+    }
+}
+
+fn text(dc: HDC, value: &str, mut area: RECT, font: HFONT, rgb: u32, format: DRAW_TEXT_FORMAT) {
+    let mut wide: Vec<u16> = value.encode_utf16().collect();
+    if wide.is_empty() {
+        return;
+    }
+    unsafe {
+        let old = SelectObject(dc, font.into());
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, color(rgb));
+        DrawTextW(dc, &mut wide, &mut area, format | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+        SelectObject(dc, old);
+    }
+}
+
+fn inset(r: RECT, by: i32) -> RECT {
+    RECT { left: r.left + by, top: r.top + by, right: r.right - by, bottom: r.bottom - by }
+}
+
+/// Custom draw for one of our buttons. They stay real buttons, so keyboard
+/// focus and screen readers keep working. Returns false to use the default.
+pub fn draw_button(draw: &NMCUSTOMDRAW) -> bool {
+    PAINT.with_borrow(|p| {
+        let Some(look) = p.looks.get(&(draw.hdr.hwndFrom.0 as isize)) else { return false };
+        let (dc, r, c) = (draw.hdc, draw.rc, p.palette);
+        let px = |v: i32| v * p.dpi / 96;
+        let state = draw.uItemState;
+        let hot = state.0 & CDIS_HOT.0 != 0;
+        let down = state.0 & CDIS_SELECTED.0 != 0;
+        let disabled = state.0 & CDIS_DISABLED.0 != 0;
+        let focused = state.0 & CDIS_FOCUS.0 != 0 && state.0 & CDIS_SHOWKEYBOARDCUES.0 != 0;
+        let center = DT_CENTER;
+        match look.role {
+            Role::Tool | Role::Strip => {
+                let back = if matches!(look.role, Role::Tool) { c.bar } else { c.strip };
+                fill(dc, r, back);
+                if (hot || down || focused) && !disabled {
+                    round(dc, r, px(16), if down { c.pressed } else { c.hover }, true);
+                }
+                text(dc, &look.text, r, p.fonts.icon, if disabled { c.faint } else { c.muted }, center);
+            }
+            Role::Caption | Role::CaptionClose => {
+                let close = matches!(look.role, Role::CaptionClose);
+                let (back, ink) = match (hot || down || focused, close) {
+                    (true, true) => (0xE81123, 0xFFFFFF),
+                    (true, false) => (c.hover, c.text),
+                    _ => (c.strip, c.text),
+                };
+                fill(dc, r, back);
+                text(dc, &look.text, r, p.fonts.small_icon, ink, center);
+            }
+            Role::Tab { active } | Role::TabClose { active } => {
+                let close = matches!(look.role, Role::TabClose { .. });
+                let back = if active {
+                    c.bar
+                } else if (hot || focused) && !close {
+                    c.hover
+                } else {
+                    c.strip
+                };
+                fill(dc, r, c.strip);
+                // The title and close buttons together form one tab shape.
+                let mut shape = r;
+                if close {
+                    shape.left -= px(12);
+                } else {
+                    shape.right += px(12);
+                }
+                round(dc, shape, px(9), back, false);
+                if close {
+                    if hot || down || focused {
+                        round(dc, inset(r, px(7)), px(10), c.pressed, true);
+                    }
+                    text(dc, glyph::CLOSE, r, p.fonts.small_icon, c.muted, center);
+                } else {
+                    let label = RECT { left: r.left + px(14), ..r };
+                    let ink = if active { c.text } else { c.muted };
+                    text(dc, &look.text, label, p.fonts.ui, ink, DT_LEFT | DT_END_ELLIPSIS);
+                }
+            }
+            Role::Shield => {
+                fill(dc, r, c.field);
+                if hot || down || focused {
+                    round(dc, r, px(14), c.hover, true);
+                }
+                let icon = RECT { right: r.left + px(28), ..r };
+                text(dc, glyph::SHIELD, icon, p.fonts.icon, c.accent, center);
+                let count = RECT { left: icon.right, ..r };
+                text(dc, &look.text, count, p.fonts.ui, c.muted, DT_LEFT);
+            }
+        }
+        true
+    })
+}
+
+/// Paints the window behind the controls, off screen first to avoid flicker.
+pub fn paint_window(client: RECT, screen: HDC) {
+    PAINT.with_borrow(|p| unsafe {
+        let (width, height) = (client.right, client.bottom);
+        if width <= 0 || height <= 0 {
+            return;
+        }
+        let dc = CreateCompatibleDC(Some(screen));
+        let bitmap = CreateCompatibleBitmap(screen, width, height);
+        let old = SelectObject(dc, bitmap.into());
+        let (c, s) = (p.palette, &p.scene);
+        let px = |v: i32| v * p.dpi / 96;
+        let bar_bottom = s.strip_height + s.bar_height;
+
+        fill(dc, client, c.page);
+        fill(dc, RECT { bottom: s.strip_height, ..client }, c.strip);
+        fill(dc, RECT { top: s.strip_height, bottom: bar_bottom, ..client }, c.bar);
+        let line = if s.loading { px(3) } else { 1 };
+        let line_color = if s.loading { c.accent } else { c.hover };
+        fill(dc, RECT { top: bar_bottom - line, bottom: bar_bottom, ..client }, line_color);
+
+        round(dc, s.pill, px(17), c.field, true);
+        let (icon, label) = s.security;
+        let icon_area = RECT { left: s.pill.left + px(8), right: s.pill.left + px(30), ..s.pill };
+        text(dc, icon, icon_area, p.fonts.icon, c.muted, DT_CENTER);
+        let label_area = RECT { left: icon_area.right + px(4), right: icon_area.right + px(84), ..s.pill };
+        text(dc, label, label_area, p.fonts.ui, c.muted, DT_LEFT);
+
+        if s.new_tab {
+            text(dc, "Habrow", s.title, p.fonts.title, c.text, DT_CENTER);
+            round(dc, s.search_pill, px(23), c.field, true);
+            let icon_area = RECT {
+                left: s.search_pill.left + px(14),
+                right: s.search_pill.left + px(40),
+                ..s.search_pill
+            };
+            text(dc, glyph::SEARCH, icon_area, p.fonts.icon, c.muted, DT_CENTER);
+            let below =
+                RECT { top: s.search_pill.bottom + px(20), bottom: s.search_pill.bottom + px(44), ..client };
+            text(dc, &s.subtitle, below, p.fonts.ui, c.muted, DT_CENTER);
+        }
+
+        let _ = BitBlt(screen, 0, 0, width, height, Some(dc), 0, 0, SRCCOPY);
+        SelectObject(dc, old);
+        let _ = DeleteObject(bitmap.into());
+        let _ = DeleteDC(dc);
+    });
+}
+
+/// Colours for the two text boxes.
+pub fn edit_colors(dc: HDC) -> HBRUSH {
+    PAINT.with_borrow(|p| unsafe {
+        SetTextColor(dc, color(p.palette.text));
+        // Both boxes sit on a rounded field.
+        SetBkColor(dc, color(p.palette.field));
+        p.field_brush
+    })
+}
