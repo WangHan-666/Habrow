@@ -67,6 +67,14 @@ const OPEN_FOLDER: u16 = 123;
 // One id per settings section, in the order of `SECTIONS`.
 const SECTION: u16 = 150;
 
+// The text box menu.
+const EDIT_UNDO: u16 = 200;
+const EDIT_CUT: u16 = 201;
+const EDIT_COPY: u16 = 202;
+const EDIT_PASTE: u16 = 203;
+const EDIT_DELETE: u16 = 204;
+const EDIT_ALL: u16 = 205;
+
 const TAB_RELOAD: u16 = 160;
 const TAB_DUPLICATE: u16 = 161;
 const TAB_PIN: u16 = 162;
@@ -357,6 +365,83 @@ pub fn set_audible(tab: u64, audible: bool) {
     });
 }
 
+pub fn set_favicon(tab: u64, stream: Option<IStream>) {
+    with(|app| {
+        if let Some(t) = app.tabs.iter().find(|t| t.id == tab) {
+            theme::set_icon(t.button, stream);
+        }
+    });
+}
+
+/// The page took the focus, for example by a click: drop what was half typed.
+pub fn page_focused() {
+    with(|app| {
+        // A menu command may have given the focus back to a text box meanwhile.
+        if ![app.address, app.search].contains(&unsafe { GetFocus() }) {
+            app.cancel_input();
+        }
+    });
+}
+
+/// A click on the window itself, outside every control.
+fn click_outside(window: HWND) {
+    let focus = unsafe { GetFocus() };
+    let edits = with(|app| {
+        app.cancel_input();
+        [app.address, app.search]
+    });
+    if edits.is_some_and(|edits| edits.contains(&focus)) {
+        let _ = unsafe { SetFocus(Some(window)) };
+    }
+}
+
+/// Our own menu for the text boxes, in place of the Windows one.
+unsafe extern "system" fn edit_proc(
+    edit: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _: usize,
+    _: usize,
+) -> LRESULT {
+    if message != WM_CONTEXTMENU {
+        return unsafe { DefSubclassProc(edit, message, wparam, lparam) };
+    }
+    let (mut start, mut end) = (0u32, 0u32);
+    let (mut at, can_undo) = unsafe {
+        let _ = SetFocus(Some(edit));
+        let range = (WPARAM(&mut start as *mut u32 as usize), LPARAM(&mut end as *mut u32 as isize));
+        SendMessageW(edit, EM_GETSEL, Some(range.0), Some(range.1));
+        let at = POINT { x: lparam.0 as i16 as i32, y: (lparam.0 >> 16) as i16 as i32 };
+        (at, SendMessageW(edit, EM_CANUNDO, None, None).0 != 0)
+    };
+    // The keyboard's menu key sends no position.
+    if lparam.0 == -1 {
+        at = below(edit);
+        at.x = at.x.saturating_sub(200);
+    }
+    use menu::item;
+    let mut entries = Vec::new();
+    if can_undo {
+        entries.push(item(EDIT_UNDO, glyph::UNDO, "Undo", "Ctrl+Z"));
+        entries.push(menu::Entry::Line);
+    }
+    if start != end {
+        entries.push(item(EDIT_CUT, glyph::CUT, "Cut", "Ctrl+X"));
+        entries.push(item(EDIT_COPY, glyph::COPY, "Copy", "Ctrl+C"));
+    }
+    entries.push(item(EDIT_PASTE, glyph::PASTE, "Paste", "Ctrl+V"));
+    if start != end {
+        entries.push(item(EDIT_DELETE, glyph::DELETE, "Delete", "Del"));
+    }
+    entries.push(menu::Entry::Line);
+    entries.push(item(EDIT_ALL, glyph::SELECT_ALL, "Select all", "Ctrl+A"));
+    if let Ok(window) = unsafe { GetParent(edit) } {
+        menu::show(window, at, false, edit, &entries);
+    }
+    LRESULT(0)
+}
+
 /// Also reports Ctrl+scroll, which WebView2 handles itself.
 pub fn zoom_changed(tab: u64, zoom: f64) {
     with(|app| {
@@ -426,6 +511,7 @@ impl App {
             let _ = unsafe { controller.Close() };
         }
         for button in [tab.button, tab.close] {
+            theme::set_icon(button, None);
             PAINT.with_borrow_mut(|p| p.looks.remove(&(button.0 as isize)));
             let _ = unsafe { DestroyWindow(button) };
         }
@@ -490,6 +576,16 @@ impl App {
     fn focus_page(&self) {
         if let Some(controller) = self.tabs.get(self.active).and_then(|t| t.controller.as_ref()) {
             let _ = unsafe { controller.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC) };
+        }
+    }
+
+    /// Puts the page address back and empties the new tab search box.
+    fn cancel_input(&mut self) {
+        // Differs from every address, so `refresh` writes it again.
+        self.shown_address = "\0".into();
+        self.refresh();
+        if !self.on_page(HISTORY_SECTION) {
+            let _ = unsafe { SetWindowTextW(self.search, w!("")) };
         }
     }
 
@@ -736,9 +832,17 @@ impl App {
         }
         for (i, tab) in self.tabs.iter().enumerate() {
             let active = i == self.active;
-            let role = Role::Tab { active, pinned: tab.pinned, sound: Self::sound(tab) };
+            // No line next to the active tab, whose shape already separates it.
+            let divider = !active && i + 1 != self.active;
+            let role = Role::Tab {
+                active,
+                pinned: tab.pinned,
+                sound: Self::sound(tab),
+                settings: tab.settings,
+                divider,
+            };
             self.look(tab.button, role, &tab.title, &tab.title);
-            self.look(tab.close, Role::TabClose { active }, glyph::CLOSE, "Close tab");
+            self.look(tab.close, Role::TabClose { active, divider }, glyph::CLOSE, "Close tab");
         }
         let percent = format!("{:.0}%", self.zoom() * 100.0);
         self.look(self.zoom_chip, Role::Chip, &percent, &format!("Zoom {percent}. Reset"));
@@ -1087,6 +1191,10 @@ extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM, lpara
             params.rgrc[0].top = top + if zoomed { frame_height(window) } else { 0 };
             return result;
         }
+        WM_LBUTTONDOWN | WM_NCLBUTTONDOWN => {
+            click_outside(window);
+            return unsafe { DefWindowProcW(window, message, wparam, lparam) };
+        }
         WM_NCHITTEST => {
             let hit = unsafe { DefWindowProcW(window, message, wparam, lparam) };
             if hit.0 != HTCLIENT as isize {
@@ -1247,6 +1355,20 @@ fn run_command(window: HWND, id: u16, control: HWND) {
         MAXIMIZE => {
             let zoomed = unsafe { IsZoomed(window) }.as_bool();
             let _ = unsafe { ShowWindow(window, if zoomed { SW_RESTORE } else { SW_MAXIMIZE }) };
+        }
+        EDIT_UNDO..=EDIT_ALL => {
+            let (message, first, last) = match id {
+                EDIT_UNDO => (EM_UNDO, 0, 0),
+                EDIT_CUT => (WM_CUT, 0, 0),
+                EDIT_COPY => (WM_COPY, 0, 0),
+                EDIT_PASTE => (WM_PASTE, 0, 0),
+                EDIT_DELETE => (WM_CLEAR, 0, 0),
+                _ => (EM_SETSEL, 0, -1),
+            };
+            unsafe {
+                let _ = SetFocus(Some(control));
+                SendMessageW(control, message, Some(WPARAM(first)), Some(LPARAM(last)));
+            }
         }
         QUIT => {
             let _ = unsafe { PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0)) };
@@ -1503,6 +1625,9 @@ pub fn run() -> Result<()> {
         }
         app.build_tiles();
         let (address, search) = (app.address, app.search);
+        for edit in [address, search] {
+            let _ = SetWindowSubclass(edit, Some(edit_proc), 1, 0);
+        }
         APP.set(Some(app));
         // Re-runs WM_NCCALCSIZE now that the window exists.
         SetWindowPos(window, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER)?;
@@ -1538,8 +1663,7 @@ pub fn run() -> Result<()> {
                 // Escape puts the page address back.
                 if in_edit && message.wParam.0 == VK_ESCAPE.0 as usize {
                     with(|app| {
-                        app.shown_address.clear();
-                        app.refresh();
+                        app.cancel_input();
                         app.focus_page();
                     });
                     continue;

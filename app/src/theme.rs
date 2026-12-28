@@ -8,7 +8,7 @@ use windows::{
     Win32::{
         Foundation::*,
         Graphics::{Dwm::*, Gdi::*, GdiPlus::*},
-        System::Registry::*,
+        System::{Com::IStream, Registry::*},
         UI::{Controls::*, Input::KeyboardAndMouse::GetFocus},
     },
     core::w,
@@ -22,6 +22,11 @@ pub mod glyph {
     pub const GLOBE: &str = "\u{E774}";
     pub const INFO: &str = "\u{E946}";
     pub const FIT: &str = "\u{E9A6}";
+    pub const UNDO: &str = "\u{E7A7}";
+    pub const CUT: &str = "\u{E8C6}";
+    pub const PASTE: &str = "\u{E77F}";
+    pub const DELETE: &str = "\u{E74D}";
+    pub const SELECT_ALL: &str = "\u{E8B3}";
     pub const PIN: &str = "\u{E718}";
     pub const COPY: &str = "\u{E8C8}";
     pub const VOLUME: &str = "\u{E767}";
@@ -123,6 +128,10 @@ pub enum Role {
         active: bool,
         pinned: bool,
         sound: Sound,
+        /// Shows the native settings page, so it has no site icon.
+        settings: bool,
+        /// A line after a pinned tab, between it and an inactive neighbour.
+        divider: bool,
     },
     MenuItem {
         icon: &'static str,
@@ -134,6 +143,7 @@ pub enum Role {
     Download(Option<u8>),
     TabClose {
         active: bool,
+        divider: bool,
     },
     Shield,
     /// The three dot button.
@@ -207,6 +217,8 @@ pub struct Paint {
     pub fonts: Fonts,
     pub dpi: i32,
     pub looks: HashMap<isize, Look>,
+    /// Site icons by tab button. Each bitmap is owned by this map.
+    icons: HashMap<isize, *mut GpBitmap>,
     pub scene: Scene,
     field_brush: HBRUSH,
 }
@@ -217,6 +229,7 @@ thread_local! {
         fonts: Fonts::default(),
         dpi: 96,
         looks: HashMap::new(),
+        icons: HashMap::new(),
         scene: Scene::default(),
         field_brush: HBRUSH::default(),
     });
@@ -227,6 +240,37 @@ pub fn start() {
     let mut token = 0;
     // Without GDI+ only the rounded shapes are missing. It lives as long as the process.
     let _ = unsafe { GdiplusStartup(&mut token, &input, std::ptr::null_mut()) };
+}
+
+/// Replaces the site icon of a tab button. `None` or unreadable data removes it.
+pub fn set_icon(button: HWND, stream: Option<IStream>) {
+    let mut bitmap = std::ptr::null_mut();
+    if let Some(stream) = stream
+        && unsafe { GdipCreateBitmapFromStream(&stream, &mut bitmap) } != Ok
+    {
+        bitmap = std::ptr::null_mut();
+    }
+    PAINT.with_borrow_mut(|p| {
+        let key = button.0 as isize;
+        let old = if bitmap.is_null() { p.icons.remove(&key) } else { p.icons.insert(key, bitmap) };
+        if let Some(old) = old {
+            let _ = unsafe { GdipDisposeImage(old.cast()) };
+        }
+    });
+    let _ = unsafe { InvalidateRect(Some(button), None, false) };
+}
+
+fn image(dc: HDC, bitmap: *mut GpBitmap, area: RECT) {
+    unsafe {
+        let mut graphics = std::ptr::null_mut();
+        if GdipCreateFromHDC(dc, &mut graphics) != Ok {
+            return;
+        }
+        let _ = GdipSetInterpolationMode(graphics, InterpolationModeHighQualityBicubic);
+        let (w, h) = (area.right - area.left, area.bottom - area.top);
+        let _ = GdipDrawImageRectI(graphics, bitmap.cast(), area.left, area.top, w, h);
+        let _ = GdipDeleteGraphics(graphics);
+    }
 }
 
 fn system_is_dark() -> bool {
@@ -403,56 +447,85 @@ pub fn draw_button(draw: &NMCUSTOMDRAW) -> bool {
                 fill(dc, r, back);
                 text(dc, &look.text, r, p.fonts.small_icon, ink, center);
             }
-            Role::Tab { active, .. } | Role::TabClose { active } => {
+            Role::Tab { active, .. } | Role::TabClose { active, .. } => {
                 let close = matches!(look.role, Role::TabClose { .. });
-                let back = if active {
-                    c.bar
-                } else if (hot || focused) && !close {
-                    c.hover
-                } else {
-                    c.strip
-                };
                 fill(dc, r, c.strip);
-                // The title and close buttons together form one tab shape.
-                let mut shape = r;
-                if close {
-                    shape.left -= px(12);
-                } else {
-                    shape.right += px(12);
-                }
-                round(dc, shape, px(9), back, false);
-                if close {
-                    if hot || down || focused {
-                        round(dc, inset(r, px(7)), px(10), c.pressed, true);
-                    }
-                    text(dc, glyph::CLOSE, r, p.fonts.small_icon, c.muted, center);
-                } else {
-                    let ink = if active { c.text } else { c.muted };
-                    let Role::Tab { pinned, sound, .. } = look.role else { return true };
-                    let speaker = match sound {
-                        Sound::Silent => None,
-                        Sound::Playing => Some(glyph::VOLUME),
-                        Sound::Muted => Some(glyph::MUTE),
-                    };
-                    if pinned {
-                        // Its own width only, not the part borrowed for the shape.
-                        match speaker {
-                            Some(icon) => text(dc, icon, r, p.fonts.icon, ink, center),
-                            None => {
-                                let initial: String =
-                                    look.text.chars().take(1).flat_map(char::to_uppercase).collect();
-                                text(dc, &initial, r, p.fonts.ui, ink, center);
-                            }
-                        }
+                if active {
+                    // The title and close buttons together form one tab shape.
+                    let mut shape = r;
+                    if close {
+                        shape.left -= px(12);
                     } else {
-                        let mut label = RECT { left: r.left + px(14), ..r };
-                        if let Some(icon) = speaker {
-                            let area = RECT { left: r.right - px(20), ..r };
-                            text(dc, icon, area, p.fonts.icon, ink, center);
-                            label.right = area.left - px(2);
-                        }
-                        text(dc, &look.text, label, p.fonts.ui, ink, DT_LEFT | DT_END_ELLIPSIS);
+                        shape.right += px(12);
                     }
+                    round(dc, shape, px(10), c.bar, false);
+                } else if (hot || focused) && !close {
+                    let shape = RECT { top: r.top + px(3), bottom: r.bottom - px(4), ..r };
+                    round(dc, shape, px(8), c.hover, true);
+                }
+                let line = || {
+                    let x = r.right - 1;
+                    fill(
+                        dc,
+                        RECT { left: x, top: r.top + px(9), right: r.right, bottom: r.bottom - px(9) },
+                        c.faint,
+                    );
+                };
+                match look.role {
+                    Role::TabClose { divider, .. } => {
+                        if hot || down || focused {
+                            round(dc, inset(r, px(7)), px(10), c.pressed, true);
+                        }
+                        text(dc, glyph::CLOSE, r, p.fonts.small_icon, c.muted, center);
+                        if divider {
+                            line();
+                        }
+                    }
+                    Role::Tab { pinned, sound, settings, divider, .. } => {
+                        let ink = if active { c.text } else { c.muted };
+                        let speaker = match sound {
+                            Sound::Silent => None,
+                            Sound::Playing => Some(glyph::VOLUME),
+                            Sound::Muted => Some(glyph::MUTE),
+                        };
+                        let site = p.icons.get(&(draw.hdr.hwndFrom.0 as isize)).filter(|_| !settings);
+                        let fallback = if settings { glyph::SETTINGS } else { glyph::GLOBE };
+                        let middle = (r.top + r.bottom) / 2;
+                        let square = |left: i32| RECT {
+                            left,
+                            top: middle - px(8),
+                            right: left + px(16),
+                            bottom: middle + px(8),
+                        };
+                        let draw_site = |area: RECT| match site {
+                            Some(&bitmap) => image(dc, bitmap, area),
+                            None => text(dc, fallback, area, p.fonts.icon, c.muted, center),
+                        };
+                        if pinned {
+                            let area = square((r.left + r.right) / 2 - px(8));
+                            match speaker {
+                                Some(icon) => text(dc, icon, r, p.fonts.icon, ink, center),
+                                None => draw_site(area),
+                            }
+                            if divider {
+                                line();
+                            }
+                        } else {
+                            let mut label = RECT { left: r.left + px(10), ..r };
+                            // A very narrow tab keeps its room for the title.
+                            if r.right - r.left > px(56) {
+                                draw_site(square(r.left + px(12)));
+                                label.left = r.left + px(36);
+                            }
+                            if let Some(icon) = speaker {
+                                let area = RECT { left: r.right - px(20), ..r };
+                                text(dc, icon, area, p.fonts.icon, ink, center);
+                                label.right = area.left - px(2);
+                            }
+                            text(dc, &look.text, label, p.fonts.ui, ink, DT_LEFT | DT_END_ELLIPSIS);
+                        }
+                    }
+                    _ => {}
                 }
             }
             Role::Menu => {

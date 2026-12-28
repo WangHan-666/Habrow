@@ -7,6 +7,9 @@ public static class U {
   [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindowEx(IntPtr p, IntPtr a, string c, string t);
   [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
   [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr SendMessage(IntPtr h, uint m, IntPtr w, StringBuilder s);
+  [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
+  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
   [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int c);
   [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
   [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
@@ -58,7 +61,10 @@ function Start-Browser($url) {
 
 $site = Join-Path $env:RUNNER_TEMP 'site'
 New-Item -ItemType Directory -Force $site | Out-Null
-Set-Content "$site/page.html" '<title>Test page</title><h1>Zoom me</h1>'
+Set-Content "$site/page.html" '<title>Test page</title><link rel="icon" href="icon.png"><h1>Zoom me</h1>'
+$icon = New-Object System.Drawing.Bitmap 32, 32
+[System.Drawing.Graphics]::FromImage($icon).Clear([System.Drawing.Color]::OrangeRed)
+$icon.Save("$site/icon.png")
 foreach ($name in 'habrow-data.bin', 'habrow-setup.exe') {
     [IO.File]::WriteAllBytes("$site/$name", (New-Object byte[] 3000000))
 }
@@ -67,6 +73,52 @@ $env:HABROW_DATA_DIR = Join-Path $env:RUNNER_TEMP 'habrow-features'
 $downloads = Join-Path $env:USERPROFILE 'Downloads'
 Start-Browser 'http://127.0.0.1:8765/page.html'
 
+function TextOf($edit) {
+    $s = New-Object System.Text.StringBuilder 2000
+    [U]::SendMessage($edit, 0x0D, [IntPtr]2000, $s) | Out-Null
+    $s.ToString()
+}
+function Click($x, $y) {
+    [U]::SetCursorPos($x, $y) | Out-Null
+    [U]::mouse_event(2, 0, 0, 0, [IntPtr]::Zero); [U]::mouse_event(4, 0, 0, 0, [IntPtr]::Zero)
+    Start-Sleep -Seconds 2
+}
+$address = [U]::FindWindowEx($window, [IntPtr]::Zero, 'Edit', [NullString]::Value)
+$search = [U]::FindWindowEx($window, $address, 'Edit', [NullString]::Value)
+$url = TextOf $address
+function EditMenu($label) {
+    [U]::PostMessage($script:address, 0x7B, $script:address, [IntPtr](-1)) | Out-Null
+    Start-Sleep -Seconds 2
+    if ($label) { Choose $label }
+}
+EditMenu
+Check (@(Buttons (Menu) | Where-Object Text -eq 'Paste').Count -eq 1) 'text box has our own menu'
+Capture 'edit-menu'
+Keys '{ESC}'
+EditMenu 'Select all'
+EditMenu 'Cut'
+Check ((TextOf $address) -eq '') "menu Cut empties the box ($(TextOf $address))"
+EditMenu 'Paste'
+Check ((TextOf $address) -eq $url) "menu Paste brings it back ($(TextOf $address))"
+
+Keys '^l'
+Keys 'half typed'
+Click 500 400
+Check ((TextOf $address) -eq $url) "click on the page cancels typing ($(TextOf $address))"
+
+Keys '^t'
+$r = New-Object U+RECT
+[U]::GetWindowRect($search, [ref]$r) | Out-Null
+Click ($r.Left + 20) ($r.Top + 8)
+Keys 'half typed'
+Check ((TextOf $search) -eq 'half typed') 'new tab search box takes typing'
+Click 60 600
+Check ((TextOf $search) -eq '') "click outside cancels the search ($(TextOf $search))"
+Keys 'ignored'
+Check ((TextOf $search) -eq '') 'the search box lost the focus'
+Keys '^w'
+
+Capture 'tabs'
 RightClick (Named 'Test page')[0].Handle
 Capture 'tab-menu'
 Choose 'Duplicate'

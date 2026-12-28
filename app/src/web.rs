@@ -270,6 +270,30 @@ pub fn attach(
             )?;
         }
 
+        controller.add_GotFocus(
+            &FocusChangedEventHandler::create(Box::new(|_, _| {
+                ui::page_focused();
+                Ok(())
+            })),
+            &mut token,
+        )?;
+
+        if let Ok(view) = view.cast::<ICoreWebView2_15>() {
+            view.add_FaviconChanged(
+                &FaviconChangedEventHandler::create(Box::new(move |view, _| {
+                    let Some(view) = view.and_then(|v| v.cast::<ICoreWebView2_15>().ok()) else {
+                        return Ok(());
+                    };
+                    let done = GetFaviconCompletedHandler::create(Box::new(move |result, stream| {
+                        ui::set_favicon(tab, result.ok().and(stream));
+                        Ok(())
+                    }));
+                    view.GetFavicon(COREWEBVIEW2_FAVICON_IMAGE_FORMAT_PNG, &done)
+                })),
+                &mut token,
+            )?;
+        }
+
         // The status bar is ours; WebView2's own would overlap the page.
         let settings = view.Settings()?;
         settings.SetIsStatusBarEnabled(false)?;
