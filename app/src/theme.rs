@@ -510,9 +510,13 @@ pub fn draw_button(draw: &NMCUSTOMDRAW) -> bool {
                 }
                 let (label, value) = look.text.split_once('\t').unwrap_or((&look.text, ""));
                 let room = RECT { right: area.right - px(56), ..area };
-                let label_area = if value.is_empty() { room } else { area };
+                // A long title stops before the value, and the value before the arrow.
+                let label_area =
+                    if value.is_empty() { room } else { RECT { right: area.right - px(180), ..area } };
                 text(dc, label, label_area, p.fonts.ui, c.text, DT_LEFT | DT_END_ELLIPSIS);
-                text(dc, value, area, p.fonts.ui, c.muted, DT_RIGHT);
+                let arrow = if kind == Row::Link { px(28) } else { 0 };
+                let value_area = RECT { right: area.right - arrow, ..area };
+                text(dc, value, value_area, p.fonts.ui, c.muted, DT_RIGHT);
                 let y = (r.top + r.bottom) / 2;
                 let at = |left: i32, right: i32, half: i32| RECT {
                     left: area.right - px(left),

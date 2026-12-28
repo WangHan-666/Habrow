@@ -605,6 +605,11 @@ impl App {
             bottom: top + px(50),
         };
         let search_pill = if filter { filter_pill } else { search_pill };
+        let hint = if filter { w!("Search history") } else { w!("Search the web") };
+        unsafe {
+            let hint = LPARAM(hint.as_ptr() as isize);
+            SendMessageW(self.search, EM_SETCUEBANNER, Some(WPARAM(1)), Some(hint));
+        }
         if filter {
             let w = filter_pill.right - filter_pill.left;
             place(self.search, filter_pill.left + px(40), filter_pill.top + px(8), w - px(52), px(20));
