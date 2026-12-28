@@ -68,6 +68,8 @@ const SETTINGS_URL: &str = "habrow://settings";
 const IDLE_BEFORE_SUSPEND: u64 = 5 * 60;
 
 const ENGINE_READY: u32 = WM_APP + 1;
+// Windows refuses to post WM_SETTINGCHANGE itself, so a theme change uses its own.
+const APPLY_THEME: u32 = WM_APP + 2;
 const RELAYOUT_TIMER: usize = 2;
 
 const KEYS: &str = "Ctrl+T\tNew tab\nCtrl+W\tClose tab\nCtrl+Tab\tNext tab\nCtrl+Shift+Tab\tPrevious tab\n\
@@ -767,7 +769,7 @@ impl App {
                 self.save_settings();
                 self.sync_settings();
                 // Applied outside this borrow, see `window_proc`.
-                let _ = unsafe { PostMessageW(Some(self.window), WM_SETTINGCHANGE, WPARAM(0), LPARAM(0)) };
+                let _ = unsafe { PostMessageW(Some(self.window), APPLY_THEME, WPARAM(0), LPARAM(0)) };
             }
             FOCUS_ADDRESS => self.focus_address(),
             NEXT_TAB => self.activate((self.active + 1) % self.tabs.len()),
@@ -1126,7 +1128,7 @@ extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM, lpara
         ENGINE_READY => {
             with(App::engine_ready);
         }
-        WM_SETTINGCHANGE => {
+        WM_SETTINGCHANGE | APPLY_THEME => {
             if let Some(theme) = with(|app| app.settings.theme) {
                 theme::apply_theme(window, theme);
                 with(|app| app.invalidate());

@@ -88,6 +88,12 @@ Capture 'settings-dark'
 Click 'Appearance'
 Click 'Light'
 Capture 'settings-light'
+# A pixel of the empty page shows whether the theme was really applied.
+$shot = [System.Drawing.Bitmap]::FromFile((Resolve-Path 'screenshots/settings-light.png'))
+$pixel = $shot.GetPixel(600, 600)
+$shot.Dispose()
+if ($pixel.R -lt 200) { throw "light theme not applied: background is $($pixel.R),$($pixel.G),$($pixel.B)" }
+Write-Output "theme ok: background $($pixel.R),$($pixel.G),$($pixel.B)"
 Stop-Process -Id $p.Id
 
 # Small copies in the log, for reviewers who cannot download artifacts.
