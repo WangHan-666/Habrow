@@ -1,17 +1,28 @@
 //! Native window, toolbar and tab strip. Everything here runs on the UI thread.
 
-use std::{cell::RefCell, path::PathBuf, rc::Rc, sync::mpsc};
+use std::{
+    cell::{Cell, RefCell},
+    path::PathBuf,
+    rc::Rc,
+    sync::mpsc,
+};
 
-use browser_core::{adblock::Blocker, omnibox};
+use browser_core::{
+    adblock::Blocker,
+    omnibox,
+    settings::{self, Search, Settings, Shortcut, Theme},
+};
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
 use windows::{
     Win32::{
         Foundation::*,
         Graphics::Gdi::*,
         System::{Com::*, LibraryLoader::GetModuleHandleW},
-        UI::{Controls::*, HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+        UI::{
+            Controls::*, HiDpi::*, Input::KeyboardAndMouse::*, Shell::ShellExecuteW, WindowsAndMessaging::*,
+        },
     },
-    core::{HSTRING, PCWSTR, Result, w},
+    core::{HSTRING, Interface, PCWSTR, Result, w},
 };
 
 use crate::{
@@ -19,13 +30,10 @@ use crate::{
     web::{self, Page},
 };
 
-const HOME: &str = "https://duckduckgo.com/";
-const SEARCH: &str = "https://duckduckgo.com/?q=%s";
-
 const BACK: u16 = 100;
 const FORWARD: u16 = 101;
 const RELOAD: u16 = 102;
-const HOME_PAGE: u16 = 103;
+const DOWNLOADS: u16 = 103;
 const NEW_TAB: u16 = 104;
 const CLOSE_TAB: u16 = 105;
 const SHIELD: u16 = 106;
@@ -37,8 +45,23 @@ const CLOSE_THIS_TAB: u16 = 111;
 const MINIMIZE: u16 = 112;
 const MAXIMIZE: u16 = 113;
 const QUIT: u16 = 114;
+const MENU: u16 = 115;
+const ADD_SHORTCUT: u16 = 116;
+const SHOW_KEYS: u16 = 117;
+const TOGGLE_ADBLOCK: u16 = 118;
+const OPEN_SHORTCUT: u16 = 119;
+const REMOVE_SHORTCUT: u16 = 120;
+// One id per choice, in the order of `Search::ALL` and `Theme::ALL`.
+const SEARCH_WITH: u16 = 130;
+const THEME: u16 = 140;
 
 const ENGINE_READY: u32 = WM_APP + 1;
+const RELAYOUT: u32 = WM_APP + 2;
+
+const KEYS: &str = "Ctrl+T\tNew tab\nCtrl+W\tClose tab\nCtrl+Tab\tNext tab\nCtrl+Shift+Tab\tPrevious tab\n\
+    Ctrl+L\tAddress bar\nCtrl+R\tReload\nAlt+Left\tBack\nAlt+Right\tForward\nCtrl+J\tDownloads\n\
+    Ctrl+D\tAdd page to shortcuts\nCtrl+Shift+A\tAd blocker on/off for this site\n\
+    Ctrl+Plus / Ctrl+Minus / Ctrl+0\tZoom";
 
 // Sizes at 96 DPI.
 const STRIP: i32 = 42;
@@ -48,11 +71,10 @@ const TAB_WIDTH: i32 = 240;
 const CLOSE_WIDTH: i32 = 30;
 
 /// Toolbar buttons left of the address bar. The text is the accessible name.
-const TOOLS: [(u16, PCWSTR, &str); 4] = [
+const TOOLS: [(u16, PCWSTR, &str); 3] = [
     (BACK, w!("Back"), glyph::BACK),
     (FORWARD, w!("Forward"), glyph::FORWARD),
     (RELOAD, w!("Reload"), glyph::RELOAD),
-    (HOME_PAGE, w!("Home"), glyph::HOME),
 ];
 
 struct Popup {
@@ -102,6 +124,11 @@ struct App {
     address: HWND,
     search: HWND,
     shield: HWND,
+    downloads: HWND,
+    menu: HWND,
+    tiles: Vec<HWND>,
+    settings: Settings,
+    shortcuts: Vec<Shortcut>,
     environment: Option<ICoreWebView2Environment>,
     tabs: Vec<Tab>,
     active: usize,
@@ -112,6 +139,7 @@ struct App {
 }
 
 thread_local! {
+    static ADBLOCK_ON: Cell<bool> = const { Cell::new(true) };
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
     static BLOCKER: RefCell<Option<Blocker>> = const { RefCell::new(None) };
 }
@@ -149,6 +177,8 @@ pub fn shortcut(key: u16) -> bool {
         (true, false, false, VK_TAB) => NEXT_TAB,
         (true, true, false, VK_TAB) => PREVIOUS_TAB,
         (true, true, false, VK_A) => SHIELD,
+        (true, false, false, VK_J) => DOWNLOADS,
+        (true, false, false, VK_D) => ADD_SHORTCUT,
         (false, false, true, VK_LEFT) => BACK,
         (false, false, true, VK_RIGHT) => FORWARD,
         _ => return false,
@@ -158,6 +188,9 @@ pub fn shortcut(key: u16) -> bool {
 }
 
 pub fn should_block(url: &str, source: &str, top: &str, kind: &str, method: &str) -> bool {
+    if !ADBLOCK_ON.get() {
+        return false;
+    }
     BLOCKER.with_borrow_mut(|b| b.as_mut().is_some_and(|b| b.should_block(url, source, top, kind, method)))
 }
 
@@ -367,7 +400,9 @@ impl App {
     fn submit(&mut self, from: HWND) {
         let mut buffer = [0u16; 4096];
         let length = unsafe { GetWindowTextW(from, &mut buffer) } as usize;
-        if let Some(url) = omnibox::resolve(&String::from_utf16_lossy(&buffer[..length]), SEARCH) {
+        if let Some(url) =
+            omnibox::resolve(&String::from_utf16_lossy(&buffer[..length]), self.settings.search.template())
+        {
             self.navigate(url);
         }
     }
@@ -410,8 +445,15 @@ impl App {
             place(*button, x, y, size, size);
             x += size + px(2);
         }
-        let pill =
-            RECT { left: x + px(6), top: strip + px(6), right: width - px(14), bottom: strip + px(40) };
+        let menu_left = width - px(8) - size;
+        place(self.menu, menu_left, y, size, size);
+        place(self.downloads, menu_left - px(2) - size, y, size, size);
+        let pill = RECT {
+            left: x + px(6),
+            top: strip + px(6),
+            right: menu_left - size - px(10),
+            bottom: strip + px(40),
+        };
 
         let blank = self.tabs.get(self.active).is_some_and(Tab::is_blank);
         let secure = self.security().1;
@@ -437,6 +479,16 @@ impl App {
             px(20),
         );
         let _ = unsafe { ShowWindow(self.search, if blank { SW_SHOW } else { SW_HIDE }) };
+
+        let (tile_width, tile_height) = (px(112), px(100));
+        let columns = ((width - px(40)) / tile_width).clamp(1, 4) as usize;
+        for (i, tile) in self.tiles.iter().enumerate() {
+            let in_row = (self.tiles.len() - i / columns * columns).min(columns) as i32;
+            let x = (width - in_row * tile_width) / 2 + (i % columns) as i32 * tile_width;
+            let y = search_pill.bottom + px(64) + (i / columns) as i32 * tile_height;
+            place(*tile, x, y, tile_width - px(8), tile_height - px(4));
+            let _ = unsafe { ShowWindow(*tile, if blank { SW_SHOW } else { SW_HIDE }) };
+        }
 
         PAINT.with_borrow_mut(|p| {
             p.scene.strip_height = strip;
@@ -516,8 +568,7 @@ impl App {
                 RELOAD if tab.loading => (glyph::STOP, "Stop"),
                 RELOAD => (picture, "Reload"),
                 BACK => (picture, "Back"),
-                FORWARD => (picture, "Forward"),
-                _ => (picture, "Home"),
+                _ => (picture, "Forward"),
             };
             self.look(*button, Role::Tool, picture, name);
         }
@@ -529,6 +580,8 @@ impl App {
         let zoomed = unsafe { IsZoomed(self.window) }.as_bool();
         let maximize = if zoomed { (glyph::RESTORE, "Restore") } else { (glyph::MAXIMIZE, "Maximize") };
         self.look(self.new_tab, Role::Strip, glyph::ADD, "New tab");
+        self.look(self.downloads, Role::Tool, glyph::DOWNLOAD, "Downloads");
+        self.look(self.menu, Role::Menu, "", "Settings and more");
         self.look(self.captions[0], Role::Caption, glyph::MINIMIZE, "Minimize");
         self.look(self.captions[1], Role::Caption, maximize.0, maximize.1);
         self.look(self.captions[2], Role::CaptionClose, glyph::CLOSE, "Close");
@@ -540,6 +593,7 @@ impl App {
         let Some(tab) = self.tabs.get(self.active) else { return };
         let page = tab.page.borrow();
         let (count, name) = BLOCKER.with_borrow(|b| match b {
+            _ if !self.settings.adblock => ("Off".to_string(), "Adblock is turned off".to_string()),
             None => ("...".to_string(), "Adblock loading".to_string()),
             Some(b) if b.site_allowed(&page.url) => {
                 ("Off".to_string(), "Adblock off for this site. Turn on".to_string())
@@ -554,6 +608,7 @@ impl App {
         let loading = tab.loading;
         let security = self.security();
         let subtitle = match total {
+            _ if !self.settings.adblock => "The ad blocker is turned off".to_string(),
             None => "Preparing the ad blocker...".to_string(),
             Some(total) => format!("{total} ads and trackers blocked in this session"),
         };
@@ -626,19 +681,37 @@ impl App {
                     self.close_tab(index);
                 }
             }
-            MINIMIZE => {
-                let _ = unsafe { ShowWindow(self.window, SW_MINIMIZE) };
-            }
-            MAXIMIZE => {
-                let zoomed = unsafe { IsZoomed(self.window) }.as_bool();
-                let _ = unsafe { ShowWindow(self.window, if zoomed { SW_RESTORE } else { SW_MAXIMIZE }) };
-            }
-            QUIT => {
-                let _ = unsafe { PostMessageW(Some(self.window), WM_CLOSE, WPARAM(0), LPARAM(0)) };
-            }
             NEW_TAB => self.new_tab(String::new(), None),
             CLOSE_TAB => self.close_tab(self.active),
-            HOME_PAGE => self.navigate(HOME.into()),
+            DOWNLOADS => self.show_downloads(),
+            ADD_SHORTCUT => self.add_shortcut(),
+            OPEN_SHORTCUT => {
+                if let Some(index) = self.tiles.iter().position(|t| *t == control) {
+                    self.navigate(self.shortcuts[index].url.clone());
+                }
+            }
+            REMOVE_SHORTCUT => {
+                if let Some(index) = self.tiles.iter().position(|t| *t == control) {
+                    self.shortcuts.remove(index);
+                    self.save_shortcuts();
+                }
+            }
+            TOGGLE_ADBLOCK => {
+                self.settings.adblock = !self.settings.adblock;
+                self.save_settings();
+                self.command(RELOAD, control);
+                self.refresh();
+            }
+            id if (SEARCH_WITH..SEARCH_WITH + 3).contains(&id) => {
+                self.settings.search = Search::ALL[(id - SEARCH_WITH) as usize];
+                self.save_settings();
+            }
+            id if (THEME..THEME + 3).contains(&id) => {
+                self.settings.theme = Theme::ALL[(id - THEME) as usize];
+                self.save_settings();
+                // Applied outside this borrow, see `window_proc`.
+                let _ = unsafe { PostMessageW(Some(self.window), WM_SETTINGCHANGE, WPARAM(0), LPARAM(0)) };
+            }
             FOCUS_ADDRESS => self.focus_address(),
             NEXT_TAB => self.activate((self.active + 1) % self.tabs.len()),
             PREVIOUS_TAB => self.activate((self.active + self.tabs.len() - 1) % self.tabs.len()),
@@ -655,6 +728,63 @@ impl App {
                         _ => Ok(()),
                     }
                 };
+                // A clicked toolbar button must not keep the keyboard.
+                self.focus_page();
+            }
+        }
+    }
+
+    fn save(&self, file: &str, text: String) {
+        let saved = std::fs::create_dir_all(&self.data_dir)
+            .and_then(|()| std::fs::write(self.data_dir.join(file), text));
+        if let Err(error) = saved {
+            error_box(&format!("Could not save {file}: {error}"));
+        }
+    }
+
+    fn save_settings(&self) {
+        ADBLOCK_ON.set(self.settings.adblock);
+        self.save("settings.txt", self.settings.serialize());
+    }
+
+    fn save_shortcuts(&mut self) {
+        self.save("shortcuts.txt", settings::serialize_shortcuts(&self.shortcuts));
+        self.build_tiles();
+    }
+
+    fn add_shortcut(&mut self) {
+        let Some(tab) = self.tabs.get(self.active) else { return };
+        let url = tab.page.borrow().url.clone();
+        if settings::add_shortcut(&mut self.shortcuts, &url, &tab.title) {
+            self.save_shortcuts();
+        }
+    }
+
+    fn build_tiles(&mut self) {
+        for tile in self.tiles.drain(..) {
+            PAINT.with_borrow_mut(|p| p.looks.remove(&(tile.0 as isize)));
+            let _ = unsafe { DestroyWindow(tile) };
+        }
+        let style = WS_TABSTOP.0 | BS_PUSHBUTTON as u32;
+        for shortcut in &self.shortcuts {
+            let Ok(tile) = self.child(w!("BUTTON"), w!(""), style, OPEN_SHORTCUT) else { continue };
+            let label = if shortcut.title.is_empty() { &shortcut.url } else { &shortcut.title };
+            self.look(tile, Role::Tile, label, label);
+            self.tiles.push(tile);
+        }
+        self.layout();
+    }
+
+    /// WebView2's own download panel: progress, pause, open and safety warnings.
+    fn show_downloads(&self) {
+        let view = self.tabs.get(self.active).and_then(|t| t.view.as_ref());
+        let shown = view
+            .and_then(|v| v.cast::<ICoreWebView2_9>().ok())
+            .is_some_and(|v| unsafe { v.OpenDefaultDownloadDialog() }.is_ok());
+        // The panel needs a loaded page. Without one, show the folder instead.
+        if !shown {
+            unsafe {
+                ShellExecuteW(None, w!("open"), w!("shell:Downloads"), None, None, SW_SHOWNORMAL);
             }
         }
     }
@@ -756,9 +886,9 @@ extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM, lpara
         WM_CTLCOLOREDIT => {
             return LRESULT(theme::edit_colors(HDC(wparam.0 as *mut _)).0 as isize);
         }
-        WM_SIZE => {
-            with(|app| {
-                let minimized = wparam.0 == SIZE_MINIMIZED as usize;
+        WM_SIZE | RELAYOUT => {
+            let done = with(|app| {
+                let minimized = unsafe { IsIconic(window) }.as_bool();
                 if let Some(c) = app.tabs.get(app.active).and_then(|t| t.controller.as_ref()) {
                     let _ = unsafe { c.SetIsVisible(!minimized) };
                 }
@@ -767,6 +897,28 @@ extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM, lpara
                     app.refresh();
                 }
             });
+            // The state was busy: try again after the current call returns.
+            if done.is_none() {
+                let _ = unsafe { PostMessageW(Some(window), RELAYOUT, WPARAM(0), LPARAM(0)) };
+            }
+        }
+        WM_GETMINMAXINFO => {
+            // SAFETY: lparam points to a MINMAXINFO for this message.
+            let info = unsafe { &mut *(lparam.0 as *mut MINMAXINFO) };
+            let dpi = unsafe { GetDpiForWindow(window) } as i32;
+            info.ptMinTrackSize = POINT { x: 480 * dpi / 96, y: 320 * dpi / 96 };
+        }
+        // Right click or Shift+F10 on a shortcut.
+        WM_CONTEXTMENU => {
+            let control = HWND(wparam.0 as *mut _);
+            if with(|app| app.tiles.contains(&control)) == Some(true) {
+                let chosen = popup_menu(window, control, |menu| {
+                    let _ = unsafe { AppendMenuW(menu, MF_STRING, REMOVE_SHORTCUT as usize, w!("Remove")) };
+                });
+                if chosen != 0 {
+                    run_command(window, chosen, control);
+                }
+            }
         }
         WM_MOVE => {
             with(|app| {
@@ -782,7 +934,7 @@ extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM, lpara
             // Controls report other notifications, such as edit changes, here too.
             let id = wparam.0 as u16;
             if (wparam.0 >> 16) as u32 == BN_CLICKED && id >= BACK {
-                with(|app| app.command(id, HWND(lparam.0 as *mut _)));
+                run_command(window, id, HWND(lparam.0 as *mut _));
             }
         }
         WM_NOTIFY => {
@@ -804,8 +956,10 @@ extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM, lpara
             with(App::engine_ready);
         }
         WM_SETTINGCHANGE => {
-            theme::apply_system_theme(window);
-            with(|app| app.invalidate());
+            if let Some(theme) = with(|app| app.settings.theme) {
+                theme::apply_theme(window, theme);
+                with(|app| app.invalidate());
+            }
         }
         WM_DPICHANGED => {
             apply_fonts(window);
@@ -823,6 +977,90 @@ extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM, lpara
         _ => return unsafe { DefWindowProcW(window, message, wparam, lparam) },
     }
     LRESULT(0)
+}
+
+/// Window and menu commands start modal loops or send messages back to us, so
+/// they run while the browser state is not borrowed.
+fn run_command(window: HWND, id: u16, control: HWND) {
+    match id {
+        MINIMIZE => {
+            let _ = unsafe { ShowWindow(window, SW_MINIMIZE) };
+        }
+        MAXIMIZE => {
+            let zoomed = unsafe { IsZoomed(window) }.as_bool();
+            let _ = unsafe { ShowWindow(window, if zoomed { SW_RESTORE } else { SW_MAXIMIZE }) };
+        }
+        QUIT => {
+            let _ = unsafe { PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+        }
+        SHOW_KEYS => unsafe {
+            MessageBoxW(Some(window), &HSTRING::from(KEYS), w!("Keyboard shortcuts"), MB_OK);
+        },
+        MENU => {
+            let Some(current) = with(|app| app.settings) else { return };
+            let chosen = popup_menu(window, control, |menu| main_menu(menu, current));
+            if chosen != 0 {
+                run_command(window, chosen, control);
+            }
+        }
+        _ => {
+            with(|app| app.command(id, control));
+        }
+    }
+}
+
+/// Shows a menu under `anchor` and returns the chosen id, or 0.
+fn popup_menu(window: HWND, anchor: HWND, fill: impl FnOnce(HMENU)) -> u16 {
+    unsafe {
+        let Ok(menu) = CreatePopupMenu() else { return 0 };
+        fill(menu);
+        let mut area = RECT::default();
+        let _ = GetWindowRect(anchor, &mut area);
+        let chosen = TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_RIGHTALIGN | TPM_TOPALIGN,
+            area.right,
+            area.bottom,
+            None,
+            window,
+            None,
+        );
+        let _ = DestroyMenu(menu);
+        chosen.0 as u16
+    }
+}
+
+fn main_menu(menu: HMENU, current: Settings) {
+    let item = |menu: HMENU, id: u16, label: &str, checked: bool| {
+        let flags = if checked { MF_STRING | MF_CHECKED } else { MF_STRING };
+        let _ = unsafe { AppendMenuW(menu, flags, id as usize, &HSTRING::from(label)) };
+    };
+    let line = |menu: HMENU| {
+        let _ = unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, None) };
+    };
+    item(menu, NEW_TAB, "New tab\tCtrl+T", false);
+    item(menu, DOWNLOADS, "Downloads\tCtrl+J", false);
+    item(menu, ADD_SHORTCUT, "Add page to shortcuts\tCtrl+D", false);
+    item(menu, SHOW_KEYS, "Keyboard shortcuts", false);
+    line(menu);
+    if let Ok(child) = unsafe { CreatePopupMenu() } {
+        item(child, TOGGLE_ADBLOCK, "Ad blocker", current.adblock);
+        item(child, SHIELD, "Ad blocker on/off for this site\tCtrl+Shift+A", false);
+        line(child);
+        for (i, search) in Search::ALL.into_iter().enumerate() {
+            let label = format!("Search with {}", search.name());
+            item(child, SEARCH_WITH + i as u16, &label, search == current.search);
+        }
+        line(child);
+        for (i, theme) in Theme::ALL.into_iter().enumerate() {
+            let label = format!("Theme: {}", theme.name());
+            item(child, THEME + i as u16, &label, theme == current.theme);
+        }
+        // The parent menu owns and destroys the submenu.
+        let _ = unsafe { AppendMenuW(menu, MF_POPUP, child.0 as usize, w!("Settings")) };
+    }
+    line(menu);
+    item(menu, QUIT, "Exit", false);
 }
 
 fn apply_fonts(window: HWND) {
@@ -879,7 +1117,10 @@ pub fn run() -> Result<()> {
             Some(instance),
             None,
         )?;
-        theme::apply_system_theme(window);
+        let read = |file: &str| std::fs::read_to_string(data_dir.join(file)).unwrap_or_default();
+        let saved = Settings::parse(&read("settings.txt"));
+        ADBLOCK_ON.set(saved.adblock);
+        theme::apply_theme(window, saved.theme);
         apply_fonts(window);
 
         let child = |class: PCWSTR, text: PCWSTR, style: u32, id: u16| {
@@ -891,7 +1132,7 @@ pub fn run() -> Result<()> {
             .iter()
             .map(|(id, name, _)| child(w!("BUTTON"), *name, button, *id))
             .collect::<Result<Vec<_>>>()?;
-        let app = App {
+        let mut app = App {
             window,
             instance,
             tools,
@@ -904,6 +1145,11 @@ pub fn run() -> Result<()> {
             address: child(w!("EDIT"), w!(""), edit, 0)?,
             search: child(w!("EDIT"), w!(""), edit, 0)?,
             shield: child(w!("BUTTON"), w!("Adblock"), button, SHIELD)?,
+            downloads: child(w!("BUTTON"), w!("Downloads"), button, DOWNLOADS)?,
+            menu: child(w!("BUTTON"), w!("Settings and more"), button, MENU)?,
+            tiles: Vec::new(),
+            settings: saved,
+            shortcuts: settings::parse_shortcuts(&read("shortcuts.txt")),
             environment: None,
             tabs: Vec::new(),
             active: 0,
@@ -916,6 +1162,7 @@ pub fn run() -> Result<()> {
         for (edit, hint) in [(app.address, w!("Search or type a URL")), (app.search, w!("Search the web"))] {
             SendMessageW(edit, EM_SETCUEBANNER, Some(WPARAM(1)), Some(LPARAM(hint.as_ptr() as isize)));
         }
+        app.build_tiles();
         let (address, search) = (app.address, app.search);
         APP.set(Some(app));
         // Re-runs WM_NCCALCSIZE now that the window exists.
@@ -923,7 +1170,7 @@ pub fn run() -> Result<()> {
 
         // The window is visible before WebView2 or the filter lists are loaded.
         let _ = ShowWindow(window, SW_SHOWDEFAULT);
-        let start = std::env::args().nth(1).and_then(|a| omnibox::resolve(&a, SEARCH));
+        let start = std::env::args().nth(1).and_then(|a| omnibox::resolve(&a, saved.search.template()));
         with(|app| app.new_tab(start.unwrap_or_default(), None));
         SetTimer(Some(window), 1, 500, None);
 
@@ -945,6 +1192,15 @@ pub fn run() -> Result<()> {
                 let in_edit = message.hwnd == address || message.hwnd == search;
                 if in_edit && message.wParam.0 == VK_RETURN.0 as usize {
                     with(|app| app.submit(message.hwnd));
+                    continue;
+                }
+                // Escape puts the page address back.
+                if in_edit && message.wParam.0 == VK_ESCAPE.0 as usize {
+                    with(|app| {
+                        app.shown_address.clear();
+                        app.refresh();
+                        app.focus_page();
+                    });
                     continue;
                 }
                 if shortcut(message.wParam.0 as u16) {
