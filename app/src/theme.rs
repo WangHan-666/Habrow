@@ -477,7 +477,6 @@ pub fn draw_button(draw: &NMCUSTOMDRAW) -> bool {
                 text(dc, &look.text, r, p.fonts.small_icon, ink, center);
             }
             Role::Tab { active, .. } | Role::TabClose { active, .. } => {
-                let close = matches!(look.role, Role::TabClose { .. });
                 fill(dc, r, c.strip);
                 let key = draw.hdr.hwndFrom.0 as isize;
                 let hovered = p.hover.contains(&key);
