@@ -3,6 +3,7 @@
 
 use std::{cell::RefCell, collections::HashMap};
 
+use browser_core::settings::Theme;
 use windows::{
     Win32::{
         Foundation::*,
@@ -19,7 +20,7 @@ pub mod glyph {
     pub const FORWARD: &str = "\u{E72A}";
     pub const RELOAD: &str = "\u{E72C}";
     pub const STOP: &str = "\u{E711}";
-    pub const HOME: &str = "\u{E80F}";
+    pub const DOWNLOAD: &str = "\u{E896}";
     pub const ADD: &str = "\u{E710}";
     pub const CLOSE: &str = "\u{E8BB}";
     pub const MINIMIZE: &str = "\u{E921}";
@@ -96,6 +97,10 @@ pub enum Role {
         active: bool,
     },
     Shield,
+    /// The three dot button.
+    Menu,
+    /// A shortcut on the new tab page.
+    Tile,
 }
 
 #[derive(Clone)]
@@ -163,9 +168,12 @@ fn system_is_dark() -> bool {
     result == ERROR_SUCCESS && light == 0
 }
 
-/// Follows the Windows light or dark app setting.
-pub fn apply_system_theme(window: HWND) {
-    let dark = system_is_dark();
+pub fn apply_theme(window: HWND, theme: Theme) {
+    let dark = match theme {
+        Theme::System => system_is_dark(),
+        Theme::Light => false,
+        Theme::Dark => true,
+    };
     PAINT.with_borrow_mut(|p| {
         p.palette = if dark { DARK } else { LIGHT };
         unsafe {
@@ -344,6 +352,37 @@ pub fn draw_button(draw: &NMCUSTOMDRAW) -> bool {
                     let ink = if active { c.text } else { c.muted };
                     text(dc, &look.text, label, p.fonts.ui, ink, DT_LEFT | DT_END_ELLIPSIS);
                 }
+            }
+            Role::Menu => {
+                fill(dc, r, c.bar);
+                if hot || down || focused {
+                    round(dc, r, px(16), if down { c.pressed } else { c.hover }, true);
+                }
+                let (x, y, size) = ((r.left + r.right) / 2, (r.top + r.bottom) / 2, px(4));
+                for offset in [-px(6), 0, px(6)] {
+                    let dot = RECT {
+                        left: x - size / 2,
+                        top: y + offset - size / 2,
+                        right: x + size / 2,
+                        bottom: y + offset + size / 2,
+                    };
+                    round(dc, dot, size / 2, c.muted, true);
+                }
+            }
+            Role::Tile => {
+                fill(dc, r, c.page);
+                if hot || down || focused {
+                    round(dc, r, px(12), if down { c.pressed } else { c.hover }, true);
+                }
+                let x = (r.left + r.right) / 2;
+                let circle =
+                    RECT { left: x - px(24), top: r.top + px(10), right: x + px(24), bottom: r.top + px(58) };
+                round(dc, circle, px(24), c.field, true);
+                let initial: String = look.text.chars().take(1).flat_map(char::to_uppercase).collect();
+                text(dc, &initial, circle, p.fonts.field, c.accent, center);
+                let label =
+                    RECT { left: r.left + px(6), top: circle.bottom + px(6), right: r.right - px(6), ..r };
+                text(dc, &look.text, label, p.fonts.ui, c.text, DT_CENTER | DT_END_ELLIPSIS);
             }
             Role::Shield => {
                 fill(dc, r, c.field);

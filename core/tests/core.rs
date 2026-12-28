@@ -86,3 +86,27 @@ fn rejects_bad_downloads() {
     assert!(!looks_like_filter_list("[Adblock Plus 2.0]\n"));
     assert!(!looks_like_filter_list(&"<html>error</html>".repeat(1000)));
 }
+
+#[test]
+fn settings_round_trip_and_damage() {
+    use browser_core::settings::{Search, Settings, Theme};
+    let s = Settings { search: Search::Bing, theme: Theme::Dark, adblock: false };
+    assert_eq!(Settings::parse(&s.serialize()), s);
+    assert_eq!(Settings::parse("junk\nsearch=Nope\nadblock=???"), Settings::default());
+}
+
+#[test]
+fn shortcuts() {
+    use browser_core::settings::*;
+    let mut list = Vec::new();
+    assert!(add_shortcut(&mut list, "https://a.example/", "A\tb\nc"));
+    assert!(!add_shortcut(&mut list, "https://a.example/", "again"));
+    assert!(!add_shortcut(&mut list, "file:///c:/x.exe", "no"));
+    assert!(!add_shortcut(&mut list, "javascript:alert(1)", "no"));
+    assert_eq!(parse_shortcuts(&serialize_shortcuts(&list)), list);
+    for i in 0..20 {
+        add_shortcut(&mut list, &format!("https://{i}.example/"), "x");
+    }
+    assert_eq!(list.len(), MAX_SHORTCUTS);
+    assert!(parse_shortcuts("file:///x\ty\nbroken").is_empty());
+}
