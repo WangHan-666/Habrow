@@ -11,7 +11,7 @@ use windows::{
         System::{Com::*, LibraryLoader::GetModuleHandleW},
         UI::{Controls::*, HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
     },
-    core::{HSTRING, PCWSTR, PWSTR, Result, w},
+    core::{HSTRING, PCWSTR, Result, w},
 };
 
 use crate::{

@@ -34,7 +34,6 @@ pub mod glyph {
 /// Colours are 0xRRGGBB.
 #[derive(Clone, Copy)]
 pub struct Palette {
-    pub dark: bool,
     pub strip: u32,
     pub bar: u32,
     pub field: u32,
@@ -48,7 +47,6 @@ pub struct Palette {
 }
 
 const LIGHT: Palette = Palette {
-    dark: false,
     strip: 0xDEE1E6,
     bar: 0xFFFFFF,
     field: 0xF1F3F4,
@@ -62,7 +60,6 @@ const LIGHT: Palette = Palette {
 };
 
 const DARK: Palette = Palette {
-    dark: true,
     strip: 0x202124,
     bar: 0x35363A,
     field: 0x202124,
