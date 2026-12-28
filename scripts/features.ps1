@@ -1,0 +1,152 @@
+# Uses downloads, tab actions, zoom, history and DNS the way a person would.
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Drawing, System.Windows.Forms
+Add-Type 'using System; using System.Text; using System.Runtime.InteropServices;
+public static class U {
+  [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindowEx(IntPtr p, IntPtr a, string c, string t);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
+  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+  [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int c);
+  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+  [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+  [DllImport("user32.dll")] public static extern void mouse_event(uint f, int x, int y, int d, IntPtr e);
+  [DllImport("user32.dll")] public static extern void keybd_event(byte k, byte s, uint f, IntPtr e);
+}'
+New-Item -ItemType Directory -Force screenshots | Out-Null
+$failures = @()
+function Check($ok, $what) {
+    Write-Output "FEATURE $(if ($ok) { 'ok  ' } else { 'FAIL' }) $what"
+    if (-not $ok) { $script:failures += $what }
+}
+function Buttons($parent) {
+    $h = [IntPtr]::Zero
+    while (($h = [U]::FindWindowEx($parent, $h, 'Button', $null)) -ne [IntPtr]::Zero) {
+        $s = New-Object System.Text.StringBuilder 300
+        [U]::GetWindowText($h, $s, 300) | Out-Null
+        [pscustomobject]@{ Handle = $h; Text = $s.ToString(); Visible = [U]::IsWindowVisible($h) }
+    }
+}
+function Named($pattern) { @(Buttons $script:window | Where-Object { $_.Text -like $pattern -and $_.Visible }) }
+function Menu { [U]::FindWindowEx([IntPtr]::Zero, [IntPtr]::Zero, 'HabrowMenu', $null) }
+function Press($handle) { [U]::PostMessage($handle, 0xF5, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null; Start-Sleep -Seconds 2 }
+function Choose($label) {
+    $item = @(Buttons (Menu) | Where-Object Text -eq $label)
+    if (-not $item) { Check $false "menu entry '$label' exists"; return }
+    Press $item[0].Handle
+}
+function RightClick($handle) {
+    [U]::PostMessage($script:window, 0x7B, $handle, [IntPtr](-1)) | Out-Null
+    Start-Sleep -Seconds 2
+}
+function Keys($keys) { [U]::SetForegroundWindow($script:window) | Out-Null; [System.Windows.Forms.SendKeys]::SendWait($keys); Start-Sleep -Seconds 3 }
+function Capture($name) {
+    $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+    $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+    [System.Drawing.Graphics]::FromImage($bmp).CopyFromScreen(0, 0, 0, 0, $bmp.Size)
+    $bmp.Save("screenshots/$name.png")
+}
+function Start-Browser($url) {
+    $script:p = Start-Process 'target/release/habrow.exe' -ArgumentList $url -PassThru
+    Start-Sleep -Seconds 10
+    $script:p.Refresh()
+    $script:window = $script:p.MainWindowHandle
+    [U]::ShowWindow($script:window, 3) | Out-Null
+    [U]::SetForegroundWindow($script:window) | Out-Null
+    Start-Sleep -Seconds 2
+}
+
+$site = Join-Path $env:RUNNER_TEMP 'site'
+New-Item -ItemType Directory -Force $site | Out-Null
+Set-Content "$site/page.html" '<title>Test page</title><h1>Zoom me</h1>'
+foreach ($name in 'habrow-data.bin', 'habrow-setup.exe') {
+    [IO.File]::WriteAllBytes("$site/$name", (New-Object byte[] 3000000))
+}
+$server = Start-Process python -ArgumentList '-m', 'http.server', '8765', '--bind', '127.0.0.1', '--directory', $site -PassThru
+$env:HABROW_DATA_DIR = Join-Path $env:RUNNER_TEMP 'habrow-features'
+$downloads = Join-Path $env:USERPROFILE 'Downloads'
+Start-Browser 'http://127.0.0.1:8765/page.html'
+
+RightClick (Named 'Test page')[0].Handle
+Capture 'tab-menu'
+Choose 'Duplicate'
+Start-Sleep -Seconds 4
+Check ((Named 'Test page').Count -eq 2) 'duplicate tab'
+RightClick (Named 'Test page')[0].Handle
+Choose 'Pin tab'
+Check ((Named 'Close tab').Count -eq 1) 'pinned tab has no close button'
+RightClick (Named 'Test page')[0].Handle
+Choose 'Mute tab'
+RightClick (Named 'Test page')[0].Handle
+Check (@(Buttons (Menu) | Where-Object Text -eq 'Unmute tab').Count -eq 1) 'mute tab'
+Keys '{ESC}'
+Check ((Menu) -eq [IntPtr]::Zero) 'Escape closes the menu'
+
+# Ctrl+scroll over the page.
+[U]::SetCursorPos(500, 400) | Out-Null
+[U]::mouse_event(2, 0, 0, 0, [IntPtr]::Zero); [U]::mouse_event(4, 0, 0, 0, [IntPtr]::Zero)
+Start-Sleep -Seconds 1
+[U]::keybd_event(0x11, 0, 0, [IntPtr]::Zero)
+[U]::mouse_event(0x800, 0, 0, 120, [IntPtr]::Zero)
+Start-Sleep -Milliseconds 500
+[U]::mouse_event(0x800, 0, 0, 120, [IntPtr]::Zero)
+[U]::keybd_event(0x11, 0, 2, [IntPtr]::Zero)
+Start-Sleep -Seconds 2
+$chip = Named 'Zoom *Reset'
+Check ($chip.Count -eq 1) "Ctrl+scroll zooms ($($chip.Text))"
+Capture 'zoom'
+if ($chip) { Press $chip[0].Handle; Check ((Named 'Zoom *Reset').Count -eq 0) 'zoom resets' }
+
+Keys '^l'
+Keys 'http://127.0.0.1:8765/habrow-data.bin{ENTER}'
+Start-Sleep -Seconds 3
+Check (Test-Path "$downloads/habrow-data.bin") 'file is downloaded'
+Press (Named 'Downloads')[0].Handle
+Capture 'download-popup'
+Check ((Menu) -ne [IntPtr]::Zero) 'download popup opens'
+[U]::ShowWindow($window, 6) | Out-Null
+Start-Sleep -Seconds 2
+[U]::ShowWindow($window, 3) | Out-Null
+Start-Sleep -Seconds 2
+Check ((Menu) -eq [IntPtr]::Zero) 'popup is gone after minimize and maximize'
+Press (Named 'Downloads')[0].Handle
+Choose 'Show all downloads'
+Check ((Named 'habrow-data.bin*').Count -eq 1) 'downloads page lists the file'
+Capture 'downloads-page'
+
+# A program keeps WebView2's warning panel, which must not survive a minimize.
+Keys '^t'
+Keys 'http://127.0.0.1:8765/habrow-setup.exe{ENTER}'
+Start-Sleep -Seconds 4
+Capture 'exe-popup'
+[U]::ShowWindow($window, 6) | Out-Null
+Start-Sleep -Seconds 2
+[U]::ShowWindow($window, 3) | Out-Null
+Start-Sleep -Seconds 2
+Capture 'exe-after-restore'
+
+Keys '^h'
+Check ((Named 'Test page*20??-*').Count -ge 1) 'history lists the visited page'
+Capture 'history'
+Press (Named 'Secure DNS')[0].Handle
+Capture 'dns'
+Press (Named 'Settings and more')[0].Handle
+Capture 'main-menu'
+Keys '{ESC}'
+Stop-Process -Id $p.Id
+Stop-Process -Id $server.Id
+
+# DNS: an unreachable secure server must break name lookups, a real one must not.
+foreach ($case in @(@('unreachable', 'https://127.0.0.1:1/dns-query'), @('cloudflare', 'https://cloudflare-dns.com/dns-query'))) {
+    $env:HABROW_DATA_DIR = Join-Path $env:RUNNER_TEMP "habrow-dns-$($case[0])"
+    $env:HABROW_DNS_TEMPLATE = $case[1]
+    Start-Browser 'https://example.com'
+    Start-Sleep -Seconds 5
+    $p.Refresh()
+    $loaded = $p.MainWindowTitle -like 'Example Domain*'
+    Check ($loaded -eq ($case[0] -eq 'cloudflare')) "DNS $($case[0]): window title '$($p.MainWindowTitle)'"
+    Stop-Process -Id $p.Id
+    Start-Sleep -Seconds 3
+}
+Remove-Item Env:HABROW_DNS_TEMPLATE
+if ($failures) { Write-Output "FEATURE failures: $($failures -join '; ')" }
