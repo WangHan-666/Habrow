@@ -3,14 +3,15 @@ $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Drawing, System.Windows.Forms
 Add-Type 'using System; using System.Runtime.InteropServices;
 public struct RECT { public int Left, Top, Right, Bottom; }
+public struct POINT { public int X, Y; }
 public static class Win {
   [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
   [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
   [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindowEx(IntPtr p, IntPtr a, string c, string t);
   [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
   [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr h, out RECT r);
-  [DllImport("user32.dll")] public static extern bool ClientToScreen(IntPtr h, ref System.Drawing.Point p);
-}' -ReferencedAssemblies System.Drawing
+  [DllImport("user32.dll")] public static extern bool ClientToScreen(IntPtr h, ref POINT p);
+}'
 New-Item -ItemType Directory -Force screenshots | Out-Null
 $env:HABROW_DATA_DIR = Join-Path $env:RUNNER_TEMP 'habrow-shots'
 New-Item -ItemType Directory -Force $env:HABROW_DATA_DIR | Out-Null
@@ -40,7 +41,7 @@ function Click($name) {
 function Assert-Layout($when) {
     $client = New-Object RECT
     [Win]::GetClientRect($script:window, [ref]$client) | Out-Null
-    $corner = New-Object System.Drawing.Point $client.Right, 0
+    $corner = New-Object POINT; $corner.X = $client.Right
     [Win]::ClientToScreen($script:window, [ref]$corner) | Out-Null
     $close = New-Object RECT
     [Win]::GetWindowRect((Button 'Close'), [ref]$close) | Out-Null
