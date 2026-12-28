@@ -654,6 +654,8 @@ impl App {
             p.scene.new_tab = blank;
             p.scene.filter = filter;
             p.scene.search_pill = search_pill;
+            p.scene.address = self.address.0 as isize;
+            p.scene.search = self.search.0 as isize;
             p.scene.title = RECT {
                 left: 0,
                 top: search_pill.top - px(110),
@@ -1170,7 +1172,10 @@ extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM, lpara
             // Controls report other notifications, such as edit changes, here too.
             let id = wparam.0 as u16;
             let code = (wparam.0 >> 16) as u32;
-            if code == EN_CHANGE {
+            if code == EN_SETFOCUS || code == EN_KILLFOCUS {
+                // Moves the focus ring. No state is borrowed, so it is never skipped.
+                let _ = unsafe { InvalidateRect(Some(window), None, false) };
+            } else if code == EN_CHANGE {
                 with(|app| {
                     if app.on_page(HISTORY_SECTION) && HWND(lparam.0 as *mut _) == app.search {
                         app.scroll = 0;
@@ -1304,7 +1309,7 @@ fn main_menu() -> Vec<menu::Entry> {
         Line,
         item(ZOOM_IN, glyph::ZOOM_IN, "Zoom in", "Ctrl++"),
         item(ZOOM_OUT, glyph::ZOOM_OUT, "Zoom out", "Ctrl+-"),
-        item(ZOOM_RESET, glyph::SEARCH, "Actual size", "Ctrl+0"),
+        item(ZOOM_RESET, glyph::FIT, "Actual size", "Ctrl+0"),
         Line,
         item(SHIELD, glyph::SHIELD, "Ad blocker on/off for this site", "Ctrl+Shift+A"),
         item(SETTINGS, glyph::SETTINGS, "Settings", ""),

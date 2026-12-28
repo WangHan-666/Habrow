@@ -9,7 +9,7 @@ use windows::{
         Foundation::*,
         Graphics::{Dwm::*, Gdi::*, GdiPlus::*},
         System::Registry::*,
-        UI::Controls::*,
+        UI::{Controls::*, Input::KeyboardAndMouse::GetFocus},
     },
     core::w,
 };
@@ -17,6 +17,11 @@ use windows::{
 /// Segoe MDL2 Assets code points, present on Windows 10 and 11.
 pub mod glyph {
     pub const HISTORY: &str = "\u{E81C}";
+    pub const APPEARANCE: &str = "\u{E790}";
+    pub const SPEED: &str = "\u{EC4A}";
+    pub const GLOBE: &str = "\u{E774}";
+    pub const INFO: &str = "\u{E946}";
+    pub const FIT: &str = "\u{E9A6}";
     pub const PIN: &str = "\u{E718}";
     pub const COPY: &str = "\u{E8C8}";
     pub const VOLUME: &str = "\u{E767}";
@@ -60,6 +65,8 @@ pub struct Palette {
     pub hover: u32,
     pub pressed: u32,
     pub accent: u32,
+    /// Soft accent behind the selected section.
+    pub tint: u32,
 }
 
 const LIGHT: Palette = Palette {
@@ -75,6 +82,7 @@ const LIGHT: Palette = Palette {
     hover: 0xE8EAED,
     pressed: 0xCDD0D5,
     accent: 0x1A73E8,
+    tint: 0xD3E3FD,
 };
 
 const DARK: Palette = Palette {
@@ -90,6 +98,7 @@ const DARK: Palette = Palette {
     hover: 0x48494D,
     pressed: 0x5A5B60,
     accent: 0x8AB4F8,
+    tint: 0x394457,
 };
 
 #[derive(Clone, Copy, Default)]
@@ -99,6 +108,7 @@ pub struct Fonts {
     pub icon: HFONT,
     pub small_icon: HFONT,
     pub title: HFONT,
+    pub heading: HFONT,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -133,6 +143,7 @@ pub enum Role {
     /// A section in the settings sidebar.
     Nav {
         selected: bool,
+        icon: &'static str,
     },
     /// A line of a settings card.
     Row {
@@ -180,6 +191,9 @@ pub struct Scene {
     /// The search box filters the history list.
     pub filter: bool,
     pub search_pill: RECT,
+    /// The two text boxes, to draw a ring around the one being typed in.
+    pub address: isize,
+    pub search: isize,
     pub title: RECT,
     pub subtitle: String,
     /// Heading of the settings section, empty on other pages.
@@ -285,11 +299,12 @@ pub fn set_dpi(dpi: i32) -> Fonts {
         icon: font(px(15), w!("Segoe MDL2 Assets")),
         small_icon: font(px(10), w!("Segoe MDL2 Assets")),
         title: font(px(56), w!("Segoe UI")),
+        heading: font(px(20), w!("Segoe UI Semibold")),
     };
     PAINT.with_borrow_mut(|p| {
         let old = std::mem::replace(&mut p.fonts, fonts);
         p.dpi = dpi;
-        for f in [old.ui, old.field, old.icon, old.small_icon, old.title] {
+        for f in [old.ui, old.field, old.icon, old.small_icon, old.title, old.heading] {
             let _ = unsafe { DeleteObject(f.into()) };
         }
     });
@@ -464,20 +479,24 @@ pub fn draw_button(draw: &NMCUSTOMDRAW) -> bool {
                 let x = (r.left + r.right) / 2;
                 let circle =
                     RECT { left: x - px(24), top: r.top + px(10), right: x + px(24), bottom: r.top + px(58) };
-                round(dc, circle, px(24), c.field, true);
+                // A ring keeps the circle visible on a page of nearly the same shade.
+                round(dc, circle, px(24), c.hover, true);
+                round(dc, inset(circle, 1), px(23), c.field, true);
                 let initial: String = look.text.chars().take(1).flat_map(char::to_uppercase).collect();
                 text(dc, &initial, circle, p.fonts.field, c.accent, center);
                 let label =
                     RECT { left: r.left + px(6), top: circle.bottom + px(6), right: r.right - px(6), ..r };
                 text(dc, &look.text, label, p.fonts.ui, c.text, DT_CENTER | DT_END_ELLIPSIS);
             }
-            Role::Nav { selected } => {
+            Role::Nav { selected, icon } => {
                 fill(dc, r, c.canvas);
                 if selected || hot || down || focused {
-                    round(dc, r, px(18), if selected { c.pressed } else { c.hover }, true);
+                    round(dc, r, px(18), if selected { c.tint } else { c.hover }, true);
                 }
-                let label = RECT { left: r.left + px(18), ..r };
+                let area = RECT { left: r.left + px(14), right: r.left + px(34), ..r };
+                let label = RECT { left: area.right + px(14), ..r };
                 let ink = if selected { c.accent } else { c.text };
+                text(dc, icon, area, p.fonts.icon, if selected { c.accent } else { c.muted }, center);
                 text(dc, &look.text, label, p.fonts.ui, ink, DT_LEFT | DT_END_ELLIPSIS);
             }
             Role::Row { kind, first, last } => {
@@ -544,7 +563,8 @@ pub fn draw_button(draw: &NMCUSTOMDRAW) -> bool {
             Role::MenuItem { icon, hint } => {
                 fill(dc, r, c.card);
                 if hot || down || focused {
-                    fill(dc, r, c.hover);
+                    let shape = RECT { left: r.left + px(5), right: r.right - px(5), ..r };
+                    round(dc, shape, px(8), c.hover, true);
                 }
                 let area = RECT { left: r.left + px(14), right: r.left + px(34), ..r };
                 text(dc, icon, area, p.fonts.icon, c.muted, center);
@@ -613,7 +633,14 @@ pub fn paint_window(client: RECT, screen: HDC) {
         let line_color = if s.loading { c.accent } else { c.hover };
         fill(dc, RECT { top: bar_bottom - line, bottom: bar_bottom, ..client }, line_color);
 
-        round(dc, s.pill, px(17), c.field, true);
+        let focus = GetFocus().0 as isize;
+        // A field with a ring in the given colour, two pixels wide when typed in.
+        let boxed = |area: RECT, radius: i32, typing: bool, edge: u32| {
+            round(dc, area, radius, if typing { c.accent } else { edge }, true);
+            let ring = if typing { px(2) } else { 1 };
+            round(dc, inset(area, ring), radius - ring, c.field, true);
+        };
+        boxed(s.pill, px(17), focus == s.address, c.field);
         let (icon, label) = s.security;
         let icon_area = RECT { left: s.pill.left + px(8), right: s.pill.left + px(30), ..s.pill };
         text(dc, icon, icon_area, p.fonts.icon, c.muted, DT_CENTER);
@@ -621,12 +648,12 @@ pub fn paint_window(client: RECT, screen: HDC) {
         text(dc, label, label_area, p.fonts.ui, c.muted, DT_LEFT);
 
         if !s.section.is_empty() {
-            text(dc, "Settings", s.sidebar_title, p.fonts.field, c.text, DT_LEFT);
-            text(dc, s.section, s.section_title, p.fonts.field, c.text, DT_LEFT);
+            text(dc, "Settings", s.sidebar_title, p.fonts.heading, c.text, DT_LEFT);
+            text(dc, s.section, s.section_title, p.fonts.heading, c.text, DT_LEFT);
         }
 
         if s.filter {
-            round(dc, s.search_pill, px(18), c.field, true);
+            boxed(s.search_pill, px(18), focus == s.search, c.hover);
             let right = s.search_pill.left + px(36);
             let icon_area = RECT { left: s.search_pill.left + px(8), right, ..s.search_pill };
             text(dc, glyph::SEARCH, icon_area, p.fonts.icon, c.muted, DT_CENTER);
@@ -634,7 +661,7 @@ pub fn paint_window(client: RECT, screen: HDC) {
 
         if s.new_tab {
             text(dc, "Habrow", s.title, p.fonts.title, c.text, DT_CENTER);
-            round(dc, s.search_pill, px(23), c.field, true);
+            boxed(s.search_pill, px(23), focus == s.search, c.hover);
             let icon_area = RECT {
                 left: s.search_pill.left + px(14),
                 right: s.search_pill.left + px(40),
@@ -658,8 +685,10 @@ pub fn paint_menu(dc: HDC, client: RECT, lines: &[i32]) {
     PAINT.with_borrow(|p| {
         let c = p.palette;
         fill(dc, client, c.card);
+        let edge = 12 * p.dpi / 96;
         for &y in lines {
-            fill(dc, RECT { top: y, bottom: y + 1, ..client }, c.hover);
+            let line = RECT { left: edge, top: y, right: client.right - edge, bottom: y + 1 };
+            fill(dc, line, c.hover);
         }
         unsafe {
             let brush = CreateSolidBrush(color(c.hover));

@@ -24,6 +24,18 @@ pub const SECTIONS: [&str; 9] = [
     "Keyboard shortcuts",
     "About",
 ];
+/// In the order of `SECTIONS`.
+const SECTION_ICONS: [&str; SECTIONS.len()] = [
+    glyph::SHIELD,
+    glyph::APPEARANCE,
+    glyph::SEARCH,
+    glyph::SPEED,
+    glyph::DOWNLOAD,
+    glyph::HISTORY,
+    glyph::GLOBE,
+    glyph::KEYBOARD,
+    glyph::INFO,
+];
 pub const DOWNLOADS_SECTION: usize = 4;
 pub const HISTORY_SECTION: usize = 5;
 const DNS_SECTION: usize = 6;
@@ -213,7 +225,8 @@ impl App {
             }
         }
         for (i, ((control, _), name)) in self.page_controls.iter().zip(SECTIONS).enumerate() {
-            self.look(*control, Role::Nav { selected: i == self.section }, name, name);
+            let role = Role::Nav { selected: i == self.section, icon: SECTION_ICONS[i] };
+            self.look(*control, role, name, name);
         }
         for (i, ((control, _), (_, label, kind, _))) in
             self.page_controls.iter().skip(SECTIONS.len()).zip(&rows).enumerate()
