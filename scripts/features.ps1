@@ -116,6 +116,7 @@ Click 60 600
 Check ((TextOf $search) -eq '') "click outside cancels the search ($(TextOf $search))"
 Keys 'ignored'
 Check ((TextOf $search) -eq '') 'the search box lost the focus'
+Capture 'newtab-light'
 Keys '^w'
 
 Capture 'tabs'
@@ -124,6 +125,12 @@ Capture 'tab-menu'
 Choose 'Duplicate'
 Start-Sleep -Seconds 4
 Check ((Named 'Test page').Count -eq 2) 'duplicate tab'
+$r = New-Object U+RECT
+[U]::GetWindowRect((Named 'Test page')[0].Handle, [ref]$r) | Out-Null
+[U]::SetCursorPos($r.Left + 60, $r.Top + 12) | Out-Null
+[U]::SetCursorPos($r.Left + 62, $r.Top + 14) | Out-Null
+Start-Sleep -Seconds 1
+Capture 'tab-hover'
 RightClick (Named 'Test page')[0].Handle
 Choose 'Pin tab'
 Check ((Named 'Close tab').Count -eq 1) 'pinned tab has no close button'
