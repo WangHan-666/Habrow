@@ -5,6 +5,7 @@ use std::{
     path::PathBuf,
     rc::Rc,
     sync::mpsc,
+    time::{Duration, Instant},
 };
 
 use browser_core::{
@@ -26,7 +27,7 @@ use windows::{
 };
 
 use crate::{
-    theme::{self, Look, PAINT, Role, Scene, glyph},
+    theme::{self, Look, PAINT, Role, Row, Scene, glyph},
     web::{self, Page},
 };
 
@@ -54,9 +55,20 @@ const REMOVE_SHORTCUT: u16 = 120;
 // One id per choice, in the order of `Search::ALL` and `Theme::ALL`.
 const SEARCH_WITH: u16 = 130;
 const THEME: u16 = 140;
+const SETTINGS: u16 = 121;
+const TOGGLE_SUSPEND: u16 = 122;
+const OPEN_FOLDER: u16 = 123;
+// One id per settings section, in the order of `SECTIONS`.
+const SECTION: u16 = 150;
+
+const SECTIONS: [&str; 7] =
+    ["Ad blocker", "Appearance", "Search engine", "Performance", "Downloads", "Keyboard shortcuts", "About"];
+const SHORTCUTS_SECTION: usize = 5;
+const SETTINGS_URL: &str = "habrow://settings";
+const IDLE_BEFORE_SUSPEND: u64 = 5 * 60;
 
 const ENGINE_READY: u32 = WM_APP + 1;
-const RELAYOUT: u32 = WM_APP + 2;
+const RELAYOUT_TIMER: usize = 2;
 
 const KEYS: &str = "Ctrl+T\tNew tab\nCtrl+W\tClose tab\nCtrl+Tab\tNext tab\nCtrl+Shift+Tab\tPrevious tab\n\
     Ctrl+L\tAddress bar\nCtrl+R\tReload\nAlt+Left\tBack\nAlt+Right\tForward\nCtrl+J\tDownloads\n\
@@ -107,11 +119,15 @@ struct Tab {
     popup: Option<Popup>,
     button: HWND,
     close: HWND,
+    /// Shows the native settings page instead of a web page.
+    settings: bool,
+    hidden_since: Option<Instant>,
+    suspended: bool,
 }
 
 impl Tab {
     fn is_blank(&self) -> bool {
-        self.view.is_none() && self.popup.is_none() && self.page.borrow().url.is_empty()
+        !self.settings && self.view.is_none() && self.popup.is_none() && self.page.borrow().url.is_empty()
     }
 }
 
@@ -127,6 +143,10 @@ struct App {
     downloads: HWND,
     menu: HWND,
     tiles: Vec<HWND>,
+    /// Sidebar and rows of the settings page, with their command ids.
+    page_controls: Vec<(HWND, u16)>,
+    section: usize,
+    suspend_after: Duration,
     settings: Settings,
     shortcuts: Vec<Shortcut>,
     environment: Option<ICoreWebView2Environment>,
@@ -369,6 +389,7 @@ impl App {
 
     fn navigate(&mut self, url: String) {
         let Some(tab) = self.tabs.get_mut(self.active) else { return };
+        tab.settings = false;
         match &tab.view {
             Some(view) => {
                 let _ = unsafe { view.Navigate(&HSTRING::from(url)) };
@@ -400,9 +421,10 @@ impl App {
     fn submit(&mut self, from: HWND) {
         let mut buffer = [0u16; 4096];
         let length = unsafe { GetWindowTextW(from, &mut buffer) } as usize;
-        if let Some(url) =
-            omnibox::resolve(&String::from_utf16_lossy(&buffer[..length]), self.settings.search.template())
-        {
+        let input = String::from_utf16_lossy(&buffer[..length]);
+        if input.trim() == SETTINGS_URL {
+            self.open_settings(self.section);
+        } else if let Some(url) = omnibox::resolve(&input, self.settings.search.template()) {
             self.navigate(url);
         }
     }
@@ -490,7 +512,29 @@ impl App {
             let _ = unsafe { ShowWindow(*tile, if blank { SW_SHOW } else { SW_HIDE }) };
         }
 
+        let settings = self.tabs.get(self.active).is_some_and(|t| t.settings);
+        let nav = if width >= px(760) { px(220) } else { px(150) };
+        let card = (width - nav - px(64)).min(px(680)).max(px(200));
+        let left = (nav + px(32)).max((width - card) / 2);
+        let row = if self.section == SHORTCUTS_SECTION { px(32) } else { px(52) };
+        let (mut nav_y, mut row_y) = (top + px(64), top + px(64));
+        for (control, id) in &self.page_controls {
+            if (SECTION..SECTION + SECTIONS.len() as u16).contains(id) {
+                place(*control, px(16), nav_y, nav - px(16), px(36));
+                nav_y += px(40);
+            } else {
+                place(*control, left, row_y, card, row);
+                row_y += row;
+            }
+            let _ = unsafe { ShowWindow(*control, if settings { SW_SHOW } else { SW_HIDE }) };
+        }
+
         PAINT.with_borrow_mut(|p| {
+            p.scene.section = if settings { SECTIONS[self.section] } else { "" };
+            p.scene.sidebar_title =
+                RECT { left: px(34), top: top + px(20), right: nav, bottom: top + px(52) };
+            p.scene.section_title =
+                RECT { left: left + px(2), top: top + px(20), right: left + card, bottom: top + px(52) };
             p.scene.strip_height = strip;
             p.scene.bar_height = bar;
             p.scene.pill = pill;
@@ -544,7 +588,7 @@ impl App {
 
     fn refresh(&mut self) {
         let Some(tab) = self.tabs.get(self.active) else { return };
-        let url = tab.page.borrow().url.clone();
+        let url = if tab.settings { SETTINGS_URL.to_string() } else { tab.page.borrow().url.clone() };
         // Only on change, so typing in the address bar is not overwritten.
         if url != self.shown_address {
             let shown = if url == "about:blank" { "" } else { &url };
@@ -684,6 +728,17 @@ impl App {
             NEW_TAB => self.new_tab(String::new(), None),
             CLOSE_TAB => self.close_tab(self.active),
             DOWNLOADS => self.show_downloads(),
+            OPEN_FOLDER => open_downloads_folder(),
+            SETTINGS => self.open_settings(self.section),
+            SHOW_KEYS => self.open_settings(SHORTCUTS_SECTION),
+            id if (SECTION..SECTION + SECTIONS.len() as u16).contains(&id) => {
+                self.open_settings((id - SECTION) as usize);
+            }
+            TOGGLE_SUSPEND => {
+                self.settings.suspend = !self.settings.suspend;
+                self.save_settings();
+                self.sync_settings();
+            }
             ADD_SHORTCUT => self.add_shortcut(),
             OPEN_SHORTCUT => {
                 if let Some(index) = self.tiles.iter().position(|t| *t == control) {
@@ -699,16 +754,18 @@ impl App {
             TOGGLE_ADBLOCK => {
                 self.settings.adblock = !self.settings.adblock;
                 self.save_settings();
-                self.command(RELOAD, control);
+                self.sync_settings();
                 self.refresh();
             }
             id if (SEARCH_WITH..SEARCH_WITH + 3).contains(&id) => {
                 self.settings.search = Search::ALL[(id - SEARCH_WITH) as usize];
                 self.save_settings();
+                self.sync_settings();
             }
             id if (THEME..THEME + 3).contains(&id) => {
                 self.settings.theme = Theme::ALL[(id - THEME) as usize];
                 self.save_settings();
+                self.sync_settings();
                 // Applied outside this borrow, see `window_proc`.
                 let _ = unsafe { PostMessageW(Some(self.window), WM_SETTINGCHANGE, WPARAM(0), LPARAM(0)) };
             }
@@ -747,6 +804,114 @@ impl App {
         self.save("settings.txt", self.settings.serialize());
     }
 
+    fn open_settings(&mut self, section: usize) {
+        self.section = section;
+        match self.tabs.iter().position(|t| t.settings) {
+            Some(index) if index != self.active => self.activate(index),
+            Some(_) => {}
+            None => {
+                self.new_tab(String::new(), None);
+                if let Some(tab) = self.tabs.get_mut(self.active) {
+                    tab.settings = true;
+                    tab.title = "Settings".into();
+                }
+            }
+        }
+        self.sync_settings();
+        self.shown_address.clear();
+        self.refresh();
+        self.layout();
+    }
+
+    /// The rows of the current settings section.
+    fn rows(&self) -> Vec<(u16, String, Row)> {
+        let s = self.settings;
+        let info = |text: &str| (0, text.to_string(), Row::Info);
+        match self.section {
+            0 => vec![
+                (TOGGLE_ADBLOCK, "Block ads and trackers".into(), Row::Switch(s.adblock)),
+                info("Filter lists\tEasyList, EasyPrivacy"),
+                info("Turn off for one site\tCtrl+Shift+A"),
+            ],
+            1 => Theme::ALL
+                .into_iter()
+                .zip(THEME..)
+                .map(|(t, id)| (id, t.name().into(), Row::Choice(t == s.theme)))
+                .collect(),
+            2 => Search::ALL
+                .into_iter()
+                .zip(SEARCH_WITH..)
+                .map(|(e, id)| (id, e.name().into(), Row::Choice(e == s.search)))
+                .collect(),
+            3 => vec![
+                (TOGGLE_SUSPEND, "Pause tabs not used for 5 minutes".into(), Row::Switch(s.suspend)),
+                info("Tabs that are loading or playing sound stay active"),
+            ],
+            4 => vec![(OPEN_FOLDER, "Open downloads folder".into(), Row::Link)],
+            SHORTCUTS_SECTION => KEYS.lines().map(info).collect(),
+            _ => vec![
+                info(concat!("Habrow\t", env!("CARGO_PKG_VERSION"))),
+                info("Web engine\tMicrosoft Edge WebView2"),
+            ],
+        }
+    }
+
+    /// Creates the settings controls, or only repaints them if they are the same
+    /// ones, so that a keyboard user keeps the focus after a change.
+    fn sync_settings(&mut self) {
+        let rows = self.rows();
+        let nav = (0..SECTIONS.len()).map(|i| SECTION + i as u16);
+        let ids: Vec<u16> = nav.chain(rows.iter().map(|r| r.0)).collect();
+        if !self.page_controls.iter().map(|c| c.1).eq(ids.iter().copied()) {
+            for (control, _) in self.page_controls.drain(..) {
+                PAINT.with_borrow_mut(|p| p.looks.remove(&(control.0 as isize)));
+                let _ = unsafe { DestroyWindow(control) };
+            }
+            let style = WS_TABSTOP.0 | BS_PUSHBUTTON as u32;
+            for id in ids {
+                if let Ok(control) = self.child(w!("BUTTON"), w!(""), style, id) {
+                    self.page_controls.push((control, id));
+                }
+            }
+        }
+        for (i, ((control, _), name)) in self.page_controls.iter().zip(SECTIONS).enumerate() {
+            self.look(*control, Role::Nav { selected: i == self.section }, name, name);
+        }
+        for (i, ((control, _), (_, label, kind))) in
+            self.page_controls.iter().skip(SECTIONS.len()).zip(&rows).enumerate()
+        {
+            let role = Role::Row { kind: *kind, first: i == 0, last: i + 1 == rows.len() };
+            let state = match kind {
+                Row::Switch(true) => ", on",
+                Row::Switch(false) => ", off",
+                Row::Choice(true) => ", selected",
+                _ => "",
+            };
+            self.look(*control, role, label, &format!("{}{state}", label.replace('\t', ": ")));
+        }
+    }
+
+    /// Pauses tabs that have been out of sight for a while. WebView2 resumes
+    /// them as soon as they are shown again.
+    fn suspend_idle(&mut self) {
+        let minimized = unsafe { IsIconic(self.window) }.as_bool();
+        for (i, tab) in self.tabs.iter_mut().enumerate() {
+            if i == self.active && !minimized {
+                tab.hidden_since = None;
+                tab.suspended = false;
+                continue;
+            }
+            let since = *tab.hidden_since.get_or_insert_with(Instant::now);
+            if !self.settings.suspend || tab.suspended || tab.loading || since.elapsed() < self.suspend_after
+            {
+                continue;
+            }
+            if let Some(view) = &tab.view {
+                tab.suspended = web::try_suspend(view);
+            }
+        }
+    }
+
     fn save_shortcuts(&mut self) {
         self.save("shortcuts.txt", settings::serialize_shortcuts(&self.shortcuts));
         self.build_tiles();
@@ -783,9 +948,7 @@ impl App {
             .is_some_and(|v| unsafe { v.OpenDefaultDownloadDialog() }.is_ok());
         // The panel needs a loaded page. Without one, show the folder instead.
         if !shown {
-            unsafe {
-                ShellExecuteW(None, w!("open"), w!("shell:Downloads"), None, None, SW_SHOWNORMAL);
-            }
+            open_downloads_folder();
         }
     }
 
@@ -886,7 +1049,11 @@ extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM, lpara
         WM_CTLCOLOREDIT => {
             return LRESULT(theme::edit_colors(HDC(wparam.0 as *mut _)).0 as isize);
         }
-        WM_SIZE | RELAYOUT => {
+        WM_TIMER if wparam.0 == RELAYOUT_TIMER => {
+            let _ = unsafe { KillTimer(Some(window), RELAYOUT_TIMER) };
+            unsafe { SendMessageW(window, WM_SIZE, None, None) };
+        }
+        WM_SIZE => {
             let done = with(|app| {
                 let minimized = unsafe { IsIconic(window) }.as_bool();
                 if let Some(c) = app.tabs.get(app.active).and_then(|t| t.controller.as_ref()) {
@@ -899,7 +1066,8 @@ extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM, lpara
             });
             // The state was busy: try again after the current call returns.
             if done.is_none() {
-                let _ = unsafe { PostMessageW(Some(window), RELAYOUT, WPARAM(0), LPARAM(0)) };
+                // A timer, not a posted message: that would spin while a dialog is open.
+                unsafe { SetTimer(Some(window), RELAYOUT_TIMER, 30, None) };
             }
         }
         WM_GETMINMAXINFO => {
@@ -950,7 +1118,10 @@ extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM, lpara
         }
         // Batches counter updates instead of repainting on every request.
         WM_TIMER => {
-            with(App::refresh_status);
+            with(|app| {
+                app.suspend_idle();
+                app.refresh_status();
+            });
         }
         ENGINE_READY => {
             with(App::engine_ready);
@@ -993,12 +1164,8 @@ fn run_command(window: HWND, id: u16, control: HWND) {
         QUIT => {
             let _ = unsafe { PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0)) };
         }
-        SHOW_KEYS => unsafe {
-            MessageBoxW(Some(window), &HSTRING::from(KEYS), w!("Keyboard shortcuts"), MB_OK);
-        },
         MENU => {
-            let Some(current) = with(|app| app.settings) else { return };
-            let chosen = popup_menu(window, control, |menu| main_menu(menu, current));
+            let chosen = popup_menu(window, control, main_menu);
             if chosen != 0 {
                 run_command(window, chosen, control);
             }
@@ -1030,37 +1197,28 @@ fn popup_menu(window: HWND, anchor: HWND, fill: impl FnOnce(HMENU)) -> u16 {
     }
 }
 
-fn main_menu(menu: HMENU, current: Settings) {
-    let item = |menu: HMENU, id: u16, label: &str, checked: bool| {
-        let flags = if checked { MF_STRING | MF_CHECKED } else { MF_STRING };
-        let _ = unsafe { AppendMenuW(menu, flags, id as usize, &HSTRING::from(label)) };
+fn main_menu(menu: HMENU) {
+    let item = |id: u16, label: PCWSTR| {
+        let _ = unsafe { AppendMenuW(menu, MF_STRING, id as usize, label) };
     };
-    let line = |menu: HMENU| {
+    let line = || {
         let _ = unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, None) };
     };
-    item(menu, NEW_TAB, "New tab\tCtrl+T", false);
-    item(menu, DOWNLOADS, "Downloads\tCtrl+J", false);
-    item(menu, ADD_SHORTCUT, "Add page to shortcuts\tCtrl+D", false);
-    item(menu, SHOW_KEYS, "Keyboard shortcuts", false);
-    line(menu);
-    if let Ok(child) = unsafe { CreatePopupMenu() } {
-        item(child, TOGGLE_ADBLOCK, "Ad blocker", current.adblock);
-        item(child, SHIELD, "Ad blocker on/off for this site\tCtrl+Shift+A", false);
-        line(child);
-        for (i, search) in Search::ALL.into_iter().enumerate() {
-            let label = format!("Search with {}", search.name());
-            item(child, SEARCH_WITH + i as u16, &label, search == current.search);
-        }
-        line(child);
-        for (i, theme) in Theme::ALL.into_iter().enumerate() {
-            let label = format!("Theme: {}", theme.name());
-            item(child, THEME + i as u16, &label, theme == current.theme);
-        }
-        // The parent menu owns and destroys the submenu.
-        let _ = unsafe { AppendMenuW(menu, MF_POPUP, child.0 as usize, w!("Settings")) };
+    item(NEW_TAB, w!("New tab\tCtrl+T"));
+    item(DOWNLOADS, w!("Downloads\tCtrl+J"));
+    item(ADD_SHORTCUT, w!("Add page to shortcuts\tCtrl+D"));
+    item(SHIELD, w!("Ad blocker on/off for this site\tCtrl+Shift+A"));
+    line();
+    item(SETTINGS, w!("Settings"));
+    item(SHOW_KEYS, w!("Keyboard shortcuts"));
+    line();
+    item(QUIT, w!("Exit"));
+}
+
+fn open_downloads_folder() {
+    unsafe {
+        ShellExecuteW(None, w!("open"), w!("shell:Downloads"), None, None, SW_SHOWNORMAL);
     }
-    line(menu);
-    item(menu, QUIT, "Exit", false);
 }
 
 fn apply_fonts(window: HWND) {
@@ -1148,6 +1306,14 @@ pub fn run() -> Result<()> {
             downloads: child(w!("BUTTON"), w!("Downloads"), button, DOWNLOADS)?,
             menu: child(w!("BUTTON"), w!("Settings and more"), button, MENU)?,
             tiles: Vec::new(),
+            page_controls: Vec::new(),
+            section: 0,
+            suspend_after: Duration::from_secs(
+                std::env::var("HABROW_SUSPEND_SECS")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(IDLE_BEFORE_SUSPEND),
+            ),
             settings: saved,
             shortcuts: settings::parse_shortcuts(&read("shortcuts.txt")),
             environment: None,

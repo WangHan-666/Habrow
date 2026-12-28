@@ -229,6 +229,18 @@ pub fn attach(
     }
 }
 
+/// Asks WebView2 to pause a hidden page. Pages playing sound are left alone.
+/// Returns false if it should be asked again later.
+pub fn try_suspend(view: &ICoreWebView2) -> bool {
+    unsafe {
+        if view.cast::<ICoreWebView2_8>().is_ok_and(|v| flag(|f| v.IsDocumentPlayingAudio(f))) {
+            return false;
+        }
+        let done = TrySuspendCompletedHandler::create(Box::new(|_, _| Ok(())));
+        view.cast::<ICoreWebView2_3>().and_then(|v| v.TrySuspend(&done)).is_ok()
+    }
+}
+
 pub fn can_go(view: &ICoreWebView2) -> (bool, bool) {
     unsafe { (flag(|v| view.CanGoBack(v)), flag(|v| view.CanGoForward(v))) }
 }
