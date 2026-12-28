@@ -27,7 +27,7 @@ use windows::{
         System::{Com::*, LibraryLoader::GetModuleHandleW},
         UI::{Controls::*, HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
     },
-    core::{HSTRING, Interface, PCWSTR, Result, w},
+    core::{HSTRING, PCWSTR, Result, w},
 };
 
 use crate::{
@@ -90,6 +90,7 @@ const FILE_FORGET: u16 = 179;
 const DNS_WITH: u16 = 180;
 /// The five newest downloads in the toolbar menu.
 const RECENT_FILE: u16 = 190;
+const SHOW_DOWNLOADS: u16 = 196;
 const IDLE_BEFORE_SUSPEND: u64 = 5 * 60;
 
 const ENGINE_READY: u32 = WM_APP + 1;
@@ -840,7 +841,7 @@ impl App {
             }
             NEW_TAB => self.new_tab(String::new(), None),
             CLOSE_TAB => self.close_tab(self.active),
-            DOWNLOADS => self.open_settings(DOWNLOADS_SECTION),
+            DOWNLOADS | SHOW_DOWNLOADS => self.open_settings(DOWNLOADS_SECTION),
             HISTORY => self.open_settings(HISTORY_SECTION),
             CLEAR_HISTORY => {
                 self.history.visits.clear();
@@ -1249,10 +1250,10 @@ fn run_command(window: HWND, id: u16, control: HWND) {
             }
         }
         DOWNLOADS if !control.is_invalid() && with(|app| app.downloads == control) == Some(true) => {
-            if !menu::just_closed(control) {
-                if let Some(entries) = with(|app| recent_downloads(app)) {
-                    menu::show(window, below(control), true, control, &entries);
-                }
+            if !menu::just_closed(control)
+                && let Some(entries) = with(recent_downloads)
+            {
+                menu::show(window, below(control), true, control, &entries);
             }
         }
         DOWNLOAD_ROW => {
@@ -1320,7 +1321,7 @@ fn recent_downloads(app: &mut App) -> Vec<menu::Entry> {
     } else {
         entries.push(menu::Entry::Line);
     }
-    entries.push(menu::item(DOWNLOADS, glyph::DOWNLOAD, "Show all downloads", "Ctrl+J"));
+    entries.push(menu::item(SHOW_DOWNLOADS, glyph::DOWNLOAD, "Show all downloads", "Ctrl+J"));
     entries
 }
 
