@@ -72,9 +72,6 @@ pub struct Palette {
     pub accent: u32,
     /// Soft accent behind the selected section.
     pub tint: u32,
-    /// Top and bottom of the new tab background.
-    pub sky: u32,
-    pub dusk: u32,
 }
 
 const LIGHT: Palette = Palette {
@@ -91,8 +88,6 @@ const LIGHT: Palette = Palette {
     pressed: 0xCDD0D5,
     accent: 0x1A73E8,
     tint: 0xD3E3FD,
-    sky: 0xE3EDFD,
-    dusk: 0xF8EAF4,
 };
 
 const DARK: Palette = Palette {
@@ -109,8 +104,6 @@ const DARK: Palette = Palette {
     pressed: 0x5A5B60,
     accent: 0x8AB4F8,
     tint: 0x394457,
-    sky: 0x1C2340,
-    dusk: 0x33233A,
 };
 
 #[derive(Clone, Copy, Default)]
@@ -212,12 +205,6 @@ pub struct Scene {
     pub address: isize,
     pub search: isize,
     pub title: RECT,
-    pub date: RECT,
-    /// Holds the shortcuts, or a hint when there are none.
-    pub shortcuts: RECT,
-    pub has_shortcuts: bool,
-    pub clock: String,
-    pub today: String,
     pub subtitle: String,
     /// Heading of the settings section, empty on other pages.
     pub section: &'static str,
@@ -381,19 +368,6 @@ fn fill(dc: HDC, area: RECT, rgb: u32) {
         FillRect(dc, &area, brush);
         let _ = DeleteObject(brush.into());
     }
-}
-
-/// Fills from one colour at the top to another at the bottom.
-fn gradient(dc: HDC, r: RECT, top: u32, bottom: u32) {
-    let vertex = |x: i32, y: i32, rgb: u32| {
-        let channel = |shift: u32| (((rgb >> shift) & 0xFF) << 8) as u16;
-        TRIVERTEX { x, y, Red: channel(16), Green: channel(8), Blue: channel(0), Alpha: 0 }
-    };
-    let corners = [vertex(r.left, r.top, top), vertex(r.right, r.bottom, bottom)];
-    let mesh = GRADIENT_RECT { UpperLeft: 0, LowerRight: 1 };
-    let _ = unsafe {
-        GradientFill(dc, &corners, (&mesh as *const GRADIENT_RECT).cast(), 1, GRADIENT_FILL_RECT_V)
-    };
 }
 
 /// Antialiased rounded rectangle. `bottom` rounds the lower corners too.
@@ -576,21 +550,18 @@ pub fn draw_button(draw: &NMCUSTOMDRAW) -> bool {
                 }
             }
             Role::Tile => {
-                fill(dc, r, c.card);
+                fill(dc, r, c.page);
                 if hot || down || focused {
-                    round(dc, r, px(12), if down { c.pressed } else { c.hover }, true);
+                    round(dc, r, px(8), if down { c.pressed } else { c.hover }, true);
                 }
                 let x = (r.left + r.right) / 2;
                 let circle =
-                    RECT { left: x - px(22), top: r.top + px(10), right: x + px(22), bottom: r.top + px(54) };
-                // The same site always gets the same colour.
-                const COLORS: [u32; 6] = [0x1A73E8, 0xD93025, 0x188038, 0xE8710A, 0x9334E6, 0x007B83];
-                let seed = look.text.bytes().fold(0usize, |sum, b| sum.wrapping_add(usize::from(b)));
-                round(dc, circle, px(12), COLORS[seed % COLORS.len()], true);
+                    RECT { left: x - px(24), top: r.top + px(10), right: x + px(24), bottom: r.top + px(58) };
+                round(dc, circle, px(24), c.field, true);
                 let initial: String = look.text.chars().take(1).flat_map(char::to_uppercase).collect();
-                text(dc, &initial, circle, p.fonts.heading, 0xFFFFFF, center);
+                text(dc, &initial, circle, p.fonts.field, c.muted, center);
                 let label =
-                    RECT { left: r.left + px(6), top: circle.bottom + px(8), right: r.right - px(6), ..r };
+                    RECT { left: r.left + px(6), top: circle.bottom + px(6), right: r.right - px(6), ..r };
                 text(dc, &look.text, label, p.fonts.ui, c.text, DT_CENTER | DT_END_ELLIPSIS);
             }
             Role::Nav { selected, icon } => {
@@ -765,14 +736,7 @@ pub fn paint_window(client: RECT, screen: HDC) {
         }
 
         if s.new_tab {
-            gradient(dc, RECT { top: bar_bottom, ..client }, c.sky, c.dusk);
-            text(dc, &s.clock, s.title, p.fonts.title, c.text, DT_CENTER);
-            text(dc, &s.today, s.date, p.fonts.field, c.muted, DT_CENTER);
-            round(dc, s.shortcuts, px(16), c.card, true);
-            if !s.has_shortcuts {
-                let hint = "Press Ctrl+D on a page to keep it here";
-                text(dc, hint, s.shortcuts, p.fonts.ui, c.muted, DT_CENTER);
-            }
+            text(dc, "Habrow", s.title, p.fonts.title, c.text, DT_CENTER);
             boxed(s.search_pill, px(23), focus == s.search, c.hover);
             let icon_area = RECT {
                 left: s.search_pill.left + px(14),

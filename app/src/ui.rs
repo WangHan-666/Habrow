@@ -20,7 +20,6 @@ use browser_core::{
     settings::{self, Dns, Search, Settings, Shortcut, Theme},
 };
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
-use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::{
     Win32::{
@@ -397,29 +396,6 @@ fn click_outside(window: HWND) {
     }
 }
 
-/// The time and date shown on the new tab page.
-fn clock() -> (String, String) {
-    const DAYS: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
-    const MONTHS: [&str; 12] = [
-        "January",
-        "February",
-        "March",
-        "April",
-        "May",
-        "June",
-        "July",
-        "August",
-        "September",
-        "October",
-        "November",
-        "December",
-    ];
-    let now = unsafe { GetLocalTime() };
-    let day = DAYS.get(usize::from(now.wDayOfWeek)).unwrap_or(&"");
-    let month = MONTHS.get(usize::from(now.wMonth).wrapping_sub(1)).unwrap_or(&"");
-    (format!("{:02}:{:02}", now.wHour, now.wMinute), format!("{day}, {} {month}", now.wDay))
-}
-
 /// Tracks which tab the mouse is over, across its two buttons.
 unsafe extern "system" fn tab_proc(
     button: HWND,
@@ -791,25 +767,14 @@ impl App {
         let _ = unsafe { ShowWindow(self.search, if blank || filter { SW_SHOW } else { SW_HIDE }) };
 
         let (tile_width, tile_height) = (px(112), px(100));
-        let columns = ((width - px(64)) / tile_width).clamp(1, 4) as usize;
-        let count = self.tiles.len();
-        let cards_top = search_pill.bottom + px(52);
+        let columns = ((width - px(40)) / tile_width).clamp(1, 4) as usize;
         for (i, tile) in self.tiles.iter().enumerate() {
-            let in_row = (count - i / columns * columns).min(columns) as i32;
+            let in_row = (self.tiles.len() - i / columns * columns).min(columns) as i32;
             let x = (width - in_row * tile_width) / 2 + (i % columns) as i32 * tile_width;
-            let y = cards_top + px(12) + (i / columns) as i32 * tile_height;
+            let y = search_pill.bottom + px(64) + (i / columns) as i32 * tile_height;
             place(*tile, x + px(4), y, tile_width - px(8), tile_height - px(4));
             let _ = unsafe { ShowWindow(*tile, if blank { SW_SHOW } else { SW_HIDE }) };
         }
-        let wide = if count == 0 { px(380) } else { count.min(columns) as i32 * tile_width + px(24) };
-        let rows = count.div_ceil(columns) as i32;
-        let high = if count == 0 { px(56) } else { rows * tile_height + px(20) };
-        let shortcuts = RECT {
-            left: (width - wide) / 2,
-            top: cards_top,
-            right: (width + wide) / 2,
-            bottom: cards_top + high,
-        };
 
         let row = self.row_height();
         let (mut nav_y, mut row_y) = (top + px(64), top + px(64));
@@ -840,18 +805,10 @@ impl App {
             p.scene.search = self.search.0 as isize;
             p.scene.title = RECT {
                 left: 0,
-                top: search_pill.top - px(130),
+                top: search_pill.top - px(110),
                 right: width,
-                bottom: search_pill.top - px(54),
+                bottom: search_pill.top - px(28),
             };
-            p.scene.date = RECT {
-                left: 0,
-                top: search_pill.top - px(52),
-                right: width,
-                bottom: search_pill.top - px(24),
-            };
-            p.scene.shortcuts = shortcuts;
-            p.scene.has_shortcuts = count > 0;
         });
         if let Some(controller) = self.tabs.get(self.active).and_then(|t| t.controller.as_ref()) {
             let bounds = RECT { left: 0, top, right: width, bottom: height };
@@ -977,8 +934,7 @@ impl App {
         };
         self.look(self.shield, Role::Shield, &count, &name);
         let changed = PAINT.with_borrow_mut(|p| {
-            let (clock, today) = clock();
-            let next = Scene { loading, security, subtitle, clock, today, ..p.scene.clone() };
+            let next = Scene { loading, security, subtitle, ..p.scene.clone() };
             let changed = next != p.scene;
             p.scene = next;
             changed
