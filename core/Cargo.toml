@@ -1,0 +1,8 @@
+[package]
+name = "browser-core"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+adblock = { version = "0.14", default-features = false, features = ["embedded-domain-resolver", "full-regex-handling"] }
+url = "2.5.9"
