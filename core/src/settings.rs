@@ -53,11 +53,13 @@ pub struct Settings {
     pub search: Search,
     pub theme: Theme,
     pub adblock: bool,
+    /// Pause background tabs to save CPU.
+    pub suspend: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { search: Search::default(), theme: Theme::default(), adblock: true }
+        Self { search: Search::default(), theme: Theme::default(), adblock: true, suspend: true }
     }
 }
 
@@ -78,6 +80,7 @@ impl Settings {
                     }
                 }
                 "adblock" => settings.adblock = value != "off",
+                "suspend" => settings.suspend = value != "off",
                 _ => {}
             }
         }
@@ -85,8 +88,14 @@ impl Settings {
     }
 
     pub fn serialize(&self) -> String {
-        let adblock = if self.adblock { "on" } else { "off" };
-        format!("search={}\ntheme={}\nadblock={adblock}\n", self.search.name(), self.theme.name())
+        let switch = |on| if on { "on" } else { "off" };
+        format!(
+            "search={}\ntheme={}\nadblock={}\nsuspend={}\n",
+            self.search.name(),
+            self.theme.name(),
+            switch(self.adblock),
+            switch(self.suspend)
+        )
     }
 }
 

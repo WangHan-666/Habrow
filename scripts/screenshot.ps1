@@ -81,6 +81,13 @@ Start-Browser $null
 Click 'Maximize'
 Assert-Layout 'new tab page maximized'
 Capture 'newtab-dark'
+Click 'Settings and more'
+[System.Windows.Forms.SendKeys]::SendWait('{UP}{UP}{UP}{ENTER}')
+Start-Sleep -Seconds 2
+Capture 'settings-dark'
+Click 'Appearance'
+Click 'Light'
+Capture 'settings-light'
 Stop-Process -Id $p.Id
 
 # Small copies in the log, for reviewers who cannot download artifacts.

@@ -39,6 +39,9 @@ pub struct Palette {
     pub bar: u32,
     pub field: u32,
     pub page: u32,
+    /// Background of the settings page, and the cards on it.
+    pub canvas: u32,
+    pub card: u32,
     pub text: u32,
     pub muted: u32,
     pub faint: u32,
@@ -52,6 +55,8 @@ const LIGHT: Palette = Palette {
     bar: 0xFFFFFF,
     field: 0xF1F3F4,
     page: 0xFFFFFF,
+    canvas: 0xF8F9FA,
+    card: 0xFFFFFF,
     text: 0x202124,
     muted: 0x5F6368,
     faint: 0xBDC1C6,
@@ -65,6 +70,8 @@ const DARK: Palette = Palette {
     bar: 0x35363A,
     field: 0x202124,
     page: 0x2B2C2F,
+    canvas: 0x202124,
+    card: 0x2D2E31,
     text: 0xE8EAED,
     muted: 0x9AA0A6,
     faint: 0x5F6368,
@@ -101,6 +108,25 @@ pub enum Role {
     Menu,
     /// A shortcut on the new tab page.
     Tile,
+    /// A section in the settings sidebar.
+    Nav {
+        selected: bool,
+    },
+    /// A line of a settings card.
+    Row {
+        kind: Row,
+        first: bool,
+        last: bool,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Row {
+    Switch(bool),
+    Choice(bool),
+    Link,
+    /// Text only. A tab splits it into two columns.
+    Info,
 }
 
 #[derive(Clone)]
@@ -122,6 +148,10 @@ pub struct Scene {
     pub search_pill: RECT,
     pub title: RECT,
     pub subtitle: String,
+    /// Heading of the settings section, empty on other pages.
+    pub section: &'static str,
+    pub sidebar_title: RECT,
+    pub section_title: RECT,
 }
 
 pub struct Paint {
@@ -384,6 +414,65 @@ pub fn draw_button(draw: &NMCUSTOMDRAW) -> bool {
                     RECT { left: r.left + px(6), top: circle.bottom + px(6), right: r.right - px(6), ..r };
                 text(dc, &look.text, label, p.fonts.ui, c.text, DT_CENTER | DT_END_ELLIPSIS);
             }
+            Role::Nav { selected } => {
+                fill(dc, r, c.canvas);
+                if selected || hot || down || focused {
+                    round(dc, r, px(18), if selected { c.pressed } else { c.hover }, true);
+                }
+                let label = RECT { left: r.left + px(18), ..r };
+                let ink = if selected { c.accent } else { c.text };
+                text(dc, &look.text, label, p.fonts.ui, ink, DT_LEFT | DT_END_ELLIPSIS);
+            }
+            Role::Row { kind, first, last } => {
+                fill(dc, r, c.canvas);
+                let clickable = kind != Row::Info;
+                let back = if clickable && (hot || down || focused) { c.hover } else { c.card };
+                // The rows of a card join into one rounded shape.
+                let mut shape = r;
+                if !first {
+                    shape.top -= px(12);
+                }
+                if !last {
+                    shape.bottom += px(12);
+                }
+                round(dc, shape, px(10), back, true);
+                if !first {
+                    fill(
+                        dc,
+                        RECT { left: r.left + px(20), bottom: r.top + 1, right: r.right - px(20), ..r },
+                        c.hover,
+                    );
+                }
+                let area = RECT { left: r.left + px(20), right: r.right - px(20), ..r };
+                let (label, value) = look.text.split_once('\t').unwrap_or((&look.text, ""));
+                let room = RECT { right: area.right - px(56), ..area };
+                let label_area = if value.is_empty() { room } else { area };
+                text(dc, label, label_area, p.fonts.ui, c.text, DT_LEFT | DT_END_ELLIPSIS);
+                text(dc, value, area, p.fonts.ui, c.muted, DT_RIGHT);
+                let y = (r.top + r.bottom) / 2;
+                let at = |left: i32, right: i32, half: i32| RECT {
+                    left: area.right - px(left),
+                    top: y - px(half),
+                    right: area.right - px(right),
+                    bottom: y + px(half),
+                };
+                match kind {
+                    Row::Switch(on) => {
+                        round(dc, at(36, 0, 8), px(8), if on { c.accent } else { c.faint }, true);
+                        let knob = if on { at(18, -2, 10) } else { at(38, 18, 10) };
+                        round(dc, knob, px(10), if on { c.accent } else { c.muted }, true);
+                    }
+                    Row::Choice(on) => {
+                        round(dc, at(18, 0, 9), px(9), if on { c.accent } else { c.muted }, true);
+                        round(dc, at(16, 2, 7), px(7), back, true);
+                        if on {
+                            round(dc, at(13, 5, 4), px(4), c.accent, true);
+                        }
+                    }
+                    Row::Link => text(dc, glyph::FORWARD, area, p.fonts.small_icon, c.muted, DT_RIGHT),
+                    Row::Info => {}
+                }
+            }
             Role::Shield => {
                 fill(dc, r, c.field);
                 if hot || down || focused {
@@ -413,7 +502,7 @@ pub fn paint_window(client: RECT, screen: HDC) {
         let px = |v: i32| v * p.dpi / 96;
         let bar_bottom = s.strip_height + s.bar_height;
 
-        fill(dc, client, c.page);
+        fill(dc, client, if s.section.is_empty() { c.page } else { c.canvas });
         fill(dc, RECT { bottom: s.strip_height, ..client }, c.strip);
         fill(dc, RECT { top: s.strip_height, bottom: bar_bottom, ..client }, c.bar);
         let line = if s.loading { px(3) } else { 1 };
@@ -426,6 +515,11 @@ pub fn paint_window(client: RECT, screen: HDC) {
         text(dc, icon, icon_area, p.fonts.icon, c.muted, DT_CENTER);
         let label_area = RECT { left: icon_area.right + px(4), right: icon_area.right + px(84), ..s.pill };
         text(dc, label, label_area, p.fonts.ui, c.muted, DT_LEFT);
+
+        if !s.section.is_empty() {
+            text(dc, "Settings", s.sidebar_title, p.fonts.field, c.text, DT_LEFT);
+            text(dc, s.section, s.section_title, p.fonts.field, c.text, DT_LEFT);
+        }
 
         if s.new_tab {
             text(dc, "Habrow", s.title, p.fonts.title, c.text, DT_CENTER);
