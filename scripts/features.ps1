@@ -21,14 +21,14 @@ function Check($ok, $what) {
 }
 function Buttons($parent) {
     $h = [IntPtr]::Zero
-    while (($h = [U]::FindWindowEx($parent, $h, 'Button', $null)) -ne [IntPtr]::Zero) {
+    while (($h = [U]::FindWindowEx($parent, $h, 'Button', [NullString]::Value)) -ne [IntPtr]::Zero) {
         $s = New-Object System.Text.StringBuilder 300
         [U]::GetWindowText($h, $s, 300) | Out-Null
         [pscustomobject]@{ Handle = $h; Text = $s.ToString(); Visible = [U]::IsWindowVisible($h) }
     }
 }
 function Named($pattern) { @(Buttons $script:window | Where-Object { $_.Text -like $pattern -and $_.Visible }) }
-function Menu { [U]::FindWindowEx([IntPtr]::Zero, [IntPtr]::Zero, 'HabrowMenu', $null) }
+function Menu { [U]::FindWindowEx([IntPtr]::Zero, [IntPtr]::Zero, 'HabrowMenu', [NullString]::Value) }
 function Press($handle) { [U]::PostMessage($handle, 0xF5, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null; Start-Sleep -Seconds 2 }
 function Choose($label) {
     $item = @(Buttons (Menu) | Where-Object Text -eq $label)
