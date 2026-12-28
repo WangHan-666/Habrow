@@ -11,3 +11,7 @@ jobs:
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --locked
       - run: cargo build --release --locked
+      - uses: actions/upload-artifact@v4
+        with:
+          name: habrow-windows-x64
+          path: target/release/habrow.exe

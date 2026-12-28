@@ -23,7 +23,7 @@ fn blocks_and_allows() {
         ("not a url", PAGE, "script", false),
     ];
     for (url, page, kind, expected) in cases {
-        assert_eq!(b.should_block(url, page, kind, "GET"), expected, "{url} from {page} as {kind}");
+        assert_eq!(b.should_block(url, page, page, kind, "GET"), expected, "{url} from {page} as {kind}");
     }
     assert_eq!(b.stats, Stats { blocked: 4, allowed: 5 });
 }
@@ -33,18 +33,20 @@ fn site_allowlist_covers_subdomains_only() {
     let mut b = blocker();
     let ad = "https://ads.example/a.js";
     b.allow_site("News.test");
-    assert!(!b.should_block(ad, PAGE, "script", "GET"));
-    assert!(!b.should_block(ad, "https://m.news.test/", "script", "GET"));
-    assert!(b.should_block(ad, "https://fakenews.test/", "script", "GET"));
+    assert!(!b.should_block(ad, PAGE, PAGE, "script", "GET"));
+    assert!(!b.should_block(ad, "https://m.news.test/", "https://m.news.test/", "script", "GET"));
+    assert!(b.should_block(ad, "https://fakenews.test/", "https://fakenews.test/", "script", "GET"));
+    // A frame from another site inside an allowed page stays allowed.
+    assert!(!b.should_block(ad, "https://frame.example/", PAGE, "script", "GET"));
     b.disallow_site("news.test");
-    assert!(b.should_block(ad, PAGE, "script", "GET"));
+    assert!(b.should_block(ad, PAGE, PAGE, "script", "GET"));
 }
 
 #[test]
 fn engine_round_trip_and_corrupt_data() {
     let data = blocker().serialize();
     let mut restored = Blocker::deserialize(&data).expect("round trip");
-    assert!(restored.should_block("https://ads.example/a.js", PAGE, "script", "GET"));
+    assert!(restored.should_block("https://ads.example/a.js", PAGE, PAGE, "script", "GET"));
     assert!(Blocker::deserialize(&data[..data.len() / 2]).is_none());
     assert!(Blocker::deserialize(b"junk").is_none());
 }
@@ -75,4 +77,12 @@ fn omnibox() {
         assert_eq!(resolve(input, search).as_deref(), Some(expected), "{input}");
     }
     assert_eq!(resolve("  ", search), None);
+}
+
+#[test]
+fn rejects_bad_downloads() {
+    use browser_core::adblock::looks_like_filter_list;
+    assert!(looks_like_filter_list(&format!("[Adblock Plus 2.0]\n{}", "||a.example^\n".repeat(1000))));
+    assert!(!looks_like_filter_list("[Adblock Plus 2.0]\n"));
+    assert!(!looks_like_filter_list(&"<html>error</html>".repeat(1000)));
 }

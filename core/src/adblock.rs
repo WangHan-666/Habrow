@@ -15,6 +15,11 @@ pub enum FilterList<'a> {
     Hosts(&'a str),
 }
 
+/// Rejects error pages and truncated downloads before they replace a good list.
+pub fn looks_like_filter_list(text: &str) -> bool {
+    text.starts_with("[Adblock") && text.len() > 10_000
+}
+
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Stats {
     pub blocked: u64,
@@ -67,12 +72,20 @@ impl Blocker {
         self.allowed_sites.remove(&host.to_ascii_lowercase());
     }
 
-    /// `page_url` is the top-level or frame document making the request.
-    /// `resource_type` uses adblock names: `script`, `image`, `xhr`, ...
+    /// `source_url` is the document making the request (decides third-party),
+    /// `top_url` the tab's page (decides the allowlist). `resource_type` uses
+    /// adblock names: `script`, `image`, `xhr`, ...
     /// Unparseable requests are allowed, so a parser gap never breaks a page.
-    pub fn should_block(&mut self, url: &str, page_url: &str, resource_type: &str, method: &str) -> bool {
-        let block = !self.site_allowed(page_url)
-            && Request::new(url, page_url, resource_type, method)
+    pub fn should_block(
+        &mut self,
+        url: &str,
+        source_url: &str,
+        top_url: &str,
+        resource_type: &str,
+        method: &str,
+    ) -> bool {
+        let block = !self.site_allowed(top_url)
+            && Request::new(url, source_url, resource_type, method)
                 .is_ok_and(|r| self.engine.check_network_request(&r).should_block());
         if block {
             self.stats.blocked += 1;
@@ -82,11 +95,11 @@ impl Blocker {
         block
     }
 
-    fn site_allowed(&self, page_url: &str) -> bool {
+    pub fn site_allowed(&self, top_url: &str) -> bool {
         if self.allowed_sites.is_empty() {
             return false;
         }
-        let Ok(url) = Url::parse(page_url) else { return false };
+        let Ok(url) = Url::parse(top_url) else { return false };
         let mut host = url.host_str();
         while let Some(h) = host {
             if self.allowed_sites.contains(h) {

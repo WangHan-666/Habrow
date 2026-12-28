@@ -1,0 +1,234 @@
+//! One WebView2 per tab: creation, events and request blocking.
+
+use std::{cell::RefCell, rc::Rc};
+
+use webview2_com::{Microsoft::Web::WebView2::Win32::*, *};
+use windows::{
+    Win32::{Foundation::HWND, System::Com::IStream},
+    core::{BOOL, HSTRING, Interface, PWSTR, Result, w},
+};
+
+use crate::ui;
+
+/// Page facts the request filter needs, kept apart from the UI state so the
+/// hot path never contends with it.
+#[derive(Default)]
+pub struct Page {
+    /// URL of the current top-level page.
+    pub url: String,
+    /// Target of the latest top-level navigation.
+    pub target: String,
+    pub blocked: u32,
+}
+
+pub fn create_environment(data_dir: &str) -> Result<()> {
+    let handler = CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(|result, env| {
+        match (result, env) {
+            (Ok(()), Some(env)) => ui::environment_ready(env),
+            (result, _) => ui::webview_failed(result.err()),
+        }
+        Ok(())
+    }));
+    unsafe { CreateCoreWebView2EnvironmentWithOptions(None, &HSTRING::from(data_dir), None, &handler) }
+}
+
+pub fn create_controller(env: &ICoreWebView2Environment, parent: HWND, tab: u64) -> Result<()> {
+    let handler =
+        CreateCoreWebView2ControllerCompletedHandler::create(Box::new(move |result, controller| {
+            match (result, controller) {
+                (Ok(()), Some(controller)) => ui::controller_ready(tab, controller),
+                (result, _) => ui::webview_failed(result.err()),
+            }
+            Ok(())
+        }));
+    unsafe { env.CreateCoreWebView2Controller(parent, &handler) }
+}
+
+/// Reads a string that WebView2 allocates for the caller.
+fn text(get: impl FnOnce(*mut PWSTR) -> Result<()>) -> String {
+    let mut value = PWSTR::null();
+    match get(&mut value) {
+        Ok(()) => take_pwstr(value),
+        Err(_) => String::new(),
+    }
+}
+
+fn flag(get: impl FnOnce(*mut BOOL) -> Result<()>) -> bool {
+    let mut value = BOOL::default();
+    get(&mut value).is_ok() && value.as_bool()
+}
+
+fn without_fragment(url: &str) -> &str {
+    url.split('#').next().unwrap_or(url)
+}
+
+fn resource_type(context: COREWEBVIEW2_WEB_RESOURCE_CONTEXT) -> &'static str {
+    match context {
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT => "sub_frame",
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_STYLESHEET => "stylesheet",
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE => "image",
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_MEDIA => "media",
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FONT => "font",
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_SCRIPT => "script",
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_XML_HTTP_REQUEST | COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FETCH => "xhr",
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_PING => "ping",
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_WEBSOCKET => "websocket",
+        _ => "other",
+    }
+}
+
+fn filter_request(
+    env: &ICoreWebView2Environment,
+    page: &RefCell<Page>,
+    args: &ICoreWebView2WebResourceRequestedEventArgs,
+) -> Result<()> {
+    unsafe {
+        let request = args.Request()?;
+        let url = text(|v| request.Uri(v));
+        let mut context = COREWEBVIEW2_WEB_RESOURCE_CONTEXT::default();
+        args.ResourceContext(&mut context)?;
+        let mut page = page.borrow_mut();
+        // Never block the page the user is navigating to.
+        if context == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT
+            && without_fragment(&url) == without_fragment(&page.target)
+        {
+            return Ok(());
+        }
+        let method = text(|v| request.Method(v));
+        // Absent on many requests: the page itself is then the source.
+        let referer = text(|v| request.Headers()?.GetHeader(w!("Referer"), v));
+        let source = if referer.is_empty() { &page.url } else { &referer };
+        if ui::should_block(&url, source, &page.url, resource_type(context), &method) {
+            let response = env.CreateWebResourceResponse(None::<&IStream>, 403, w!("Blocked"), w!(""))?;
+            args.SetResponse(&response)?;
+            page.blocked += 1;
+        }
+    }
+    Ok(())
+}
+
+/// Registers every handler. Must run before the first navigation.
+/// Handlers are released by `ICoreWebView2Controller::Close`.
+pub fn attach(
+    env: &ICoreWebView2Environment,
+    controller: &ICoreWebView2Controller,
+    tab: u64,
+    page: Rc<RefCell<Page>>,
+) -> Result<ICoreWebView2> {
+    let mut token = 0;
+    unsafe {
+        let view = controller.CoreWebView2()?;
+
+        view.AddWebResourceRequestedFilter(w!("*"), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL)?;
+        let (env, state) = (env.clone(), page.clone());
+        view.add_WebResourceRequested(
+            &WebResourceRequestedEventHandler::create(Box::new(move |_, args| match args {
+                Some(args) => filter_request(&env, &state, &args),
+                None => Ok(()),
+            })),
+            &mut token,
+        )?;
+
+        let state = page.clone();
+        view.add_NavigationStarting(
+            &NavigationStartingEventHandler::create(Box::new(move |_, args| {
+                if let Some(args) = args {
+                    let mut page = state.borrow_mut();
+                    page.target = text(|v| args.Uri(v));
+                    page.blocked = 0;
+                    drop(page);
+                    ui::set_loading(tab, true);
+                }
+                Ok(())
+            })),
+            &mut token,
+        )?;
+
+        view.add_NavigationCompleted(
+            &NavigationCompletedEventHandler::create(Box::new(move |_, _| {
+                ui::set_loading(tab, false);
+                Ok(())
+            })),
+            &mut token,
+        )?;
+
+        let state = page.clone();
+        view.add_SourceChanged(
+            &SourceChangedEventHandler::create(Box::new(move |view, _| {
+                if let Some(view) = view {
+                    state.borrow_mut().url = text(|v| view.Source(v));
+                    ui::refresh();
+                }
+                Ok(())
+            })),
+            &mut token,
+        )?;
+
+        view.add_DocumentTitleChanged(
+            &DocumentTitleChangedEventHandler::create(Box::new(move |view, _| {
+                if let Some(view) = view {
+                    ui::set_title(tab, text(|v| view.DocumentTitle(v)));
+                }
+                Ok(())
+            })),
+            &mut token,
+        )?;
+
+        view.add_HistoryChanged(
+            &HistoryChangedEventHandler::create(Box::new(move |_, _| {
+                ui::refresh();
+                Ok(())
+            })),
+            &mut token,
+        )?;
+
+        view.add_NewWindowRequested(
+            &NewWindowRequestedEventHandler::create(Box::new(move |_, args| {
+                let Some(args) = args else { return Ok(()) };
+                // Popups without a click or key press are dropped.
+                if flag(|v| args.IsUserInitiated(v)) {
+                    ui::open_popup(args.clone(), args.GetDeferral()?);
+                } else {
+                    args.SetHandled(true)?;
+                }
+                Ok(())
+            })),
+            &mut token,
+        )?;
+
+        view.add_WindowCloseRequested(
+            &WindowCloseRequestedEventHandler::create(Box::new(move |_, _| {
+                ui::close_requested(tab);
+                Ok(())
+            })),
+            &mut token,
+        )?;
+
+        controller.add_AcceleratorKeyPressed(
+            &AcceleratorKeyPressedEventHandler::create(Box::new(move |_, args| {
+                let Some(args) = args else { return Ok(()) };
+                let mut kind = COREWEBVIEW2_KEY_EVENT_KIND::default();
+                args.KeyEventKind(&mut kind)?;
+                if kind == COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN
+                    || kind == COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN
+                {
+                    let mut key = 0;
+                    args.VirtualKey(&mut key)?;
+                    if ui::shortcut(key as u16) {
+                        args.SetHandled(true)?;
+                    }
+                }
+                Ok(())
+            })),
+            &mut token,
+        )?;
+
+        // The status bar is ours; WebView2's own would overlap the page.
+        view.Settings()?.cast::<ICoreWebView2Settings>()?.SetIsStatusBarEnabled(false)?;
+        Ok(view)
+    }
+}
+
+pub fn can_go(view: &ICoreWebView2) -> (bool, bool) {
+    unsafe { (flag(|v| view.CanGoBack(v)), flag(|v| view.CanGoForward(v))) }
+}
