@@ -270,14 +270,6 @@ pub fn attach(
             )?;
         }
 
-        controller.add_GotFocus(
-            &FocusChangedEventHandler::create(Box::new(|_, _| {
-                ui::page_focused();
-                Ok(())
-            })),
-            &mut token,
-        )?;
-
         if let Ok(view) = view.cast::<ICoreWebView2_15>() {
             view.add_FaviconChanged(
                 &FaviconChangedEventHandler::create(Box::new(move |view, _| {

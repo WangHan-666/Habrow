@@ -105,6 +105,7 @@ const IDLE_BEFORE_SUSPEND: u64 = 5 * 60;
 const ENGINE_READY: u32 = WM_APP + 1;
 // Windows refuses to post WM_SETTINGCHANGE itself, so a theme change uses its own.
 const APPLY_THEME: u32 = WM_APP + 2;
+const INPUT_LEFT: u32 = WM_APP + 3;
 const RELAYOUT_TIMER: usize = 2;
 
 const KEYS: &str = "Ctrl+T\tNew tab\nCtrl+W\tClose tab\nCtrl+Tab\tNext tab\nCtrl+Shift+Tab\tPrevious tab\n\
@@ -374,24 +375,23 @@ pub fn set_favicon(tab: u64, stream: Option<IStream>) {
     });
 }
 
-/// The page took the focus, for example by a click: drop what was half typed.
-pub fn page_focused() {
+/// A text box lost the focus. Runs afterwards, when the new owner is known.
+fn input_left(window: HWND) {
+    // A menu or another program in front keeps what was typed.
+    if unsafe { GetForegroundWindow() } != window {
+        return;
+    }
     with(|app| {
-        // A menu command may have given the focus back to a text box meanwhile.
         if ![app.address, app.search].contains(&unsafe { GetFocus() }) {
             app.cancel_input();
         }
     });
 }
 
-/// A click on the window itself, outside every control.
+/// A click on the window itself, outside every control, leaves the text box.
 fn click_outside(window: HWND) {
     let focus = unsafe { GetFocus() };
-    let edits = with(|app| {
-        app.cancel_input();
-        [app.address, app.search]
-    });
-    if edits.is_some_and(|edits| edits.contains(&focus)) {
+    if with(|app| [app.address, app.search].contains(&focus)) == Some(true) {
         let _ = unsafe { SetFocus(Some(window)) };
     }
 }
@@ -405,6 +405,11 @@ unsafe extern "system" fn edit_proc(
     _: usize,
     _: usize,
 ) -> LRESULT {
+    if message == WM_KILLFOCUS
+        && let Ok(window) = unsafe { GetParent(edit) }
+    {
+        let _ = unsafe { PostMessageW(Some(window), INPUT_LEFT, WPARAM(0), LPARAM(0)) };
+    }
     if message != WM_CONTEXTMENU {
         return unsafe { DefSubclassProc(edit, message, wparam, lparam) };
     }
@@ -1316,6 +1321,7 @@ extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM, lpara
                 app.refresh_status();
             });
         }
+        INPUT_LEFT => input_left(window),
         ENGINE_READY => {
             with(App::engine_ready);
         }
