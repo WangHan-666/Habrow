@@ -579,10 +579,10 @@ impl App {
         let shield = px(72);
         let zoomed = (self.zoom() - 1.0).abs() > 0.001;
         let chip = if zoomed { px(56) } else { 0 };
-        place(self.address, start, pill.top + px(7), pill.right - shield - chip - start - px(8), px(20));
-        place(self.zoom_chip, pill.right - shield - chip - px(6), pill.top + px(5), chip, px(24));
+        place(self.address, start, pill.top + px(7), pill.right - shield - chip - start - px(16), px(20));
+        place(self.zoom_chip, pill.right - shield - chip - px(14), pill.top + px(5), chip, px(24));
         let _ = unsafe { ShowWindow(self.zoom_chip, if zoomed { SW_SHOW } else { SW_HIDE }) };
-        place(self.shield, pill.right - shield - px(4), pill.top + px(3), shield, px(28));
+        place(self.shield, pill.right - shield - px(12), pill.top + px(3), shield, px(28));
 
         let top = strip + bar;
         let search_width = (width - px(80)).min(px(584)).max(px(200));
