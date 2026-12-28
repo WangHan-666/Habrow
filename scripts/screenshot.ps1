@@ -32,3 +32,18 @@ foreach ($light in 1, 0) {
     Capture "newtab-$mode" $null
     Capture "page-$mode" 'https://example.com'
 }
+
+# Small copies in the log, for reviewers who cannot download artifacts.
+$codec = [System.Drawing.Imaging.ImageCodecInfo]::GetImageEncoders() | Where-Object MimeType -eq 'image/jpeg'
+$quality = New-Object System.Drawing.Imaging.EncoderParameters 1
+$quality.Param[0] = New-Object System.Drawing.Imaging.EncoderParameter ([System.Drawing.Imaging.Encoder]::Quality, [long]70)
+foreach ($file in Get-ChildItem screenshots/*.png) {
+    $image = [System.Drawing.Image]::FromFile($file.FullName)
+    $stream = New-Object System.IO.MemoryStream
+    $image.Save($stream, $codec, $quality)
+    $image.Dispose()
+    $data = [Convert]::ToBase64String($stream.ToArray())
+    for ($i = 0; $i -lt $data.Length; $i += 2000) {
+        Write-Output "IMG $($file.BaseName) $($data.Substring($i, [Math]::Min(2000, $data.Length - $i)))"
+    }
+}
