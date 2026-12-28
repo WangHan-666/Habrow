@@ -48,6 +48,41 @@ impl Theme {
     }
 }
 
+/// Who resolves host names. Anything but `System` uses DNS over HTTPS.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum Dns {
+    #[default]
+    System,
+    Cloudflare,
+    Google,
+    Quad9,
+    AdGuard,
+}
+
+impl Dns {
+    pub const ALL: [Dns; 5] = [Dns::System, Dns::Cloudflare, Dns::Google, Dns::Quad9, Dns::AdGuard];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Dns::System => "System default",
+            Dns::Cloudflare => "Cloudflare",
+            Dns::Google => "Google",
+            Dns::Quad9 => "Quad9",
+            Dns::AdGuard => "AdGuard",
+        }
+    }
+
+    pub fn template(self) -> Option<&'static str> {
+        match self {
+            Dns::System => None,
+            Dns::Cloudflare => Some("https://cloudflare-dns.com/dns-query"),
+            Dns::Google => Some("https://dns.google/dns-query{?dns}"),
+            Dns::Quad9 => Some("https://dns.quad9.net/dns-query"),
+            Dns::AdGuard => Some("https://dns.adguard-dns.com/dns-query"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Settings {
     pub search: Search,
@@ -55,11 +90,18 @@ pub struct Settings {
     pub adblock: bool,
     /// Pause background tabs to save CPU.
     pub suspend: bool,
+    pub dns: Dns,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { search: Search::default(), theme: Theme::default(), adblock: true, suspend: true }
+        Self {
+            search: Search::default(),
+            theme: Theme::default(),
+            adblock: true,
+            suspend: true,
+            dns: Dns::default(),
+        }
     }
 }
 
@@ -81,6 +123,11 @@ impl Settings {
                 }
                 "adblock" => settings.adblock = value != "off",
                 "suspend" => settings.suspend = value != "off",
+                "dns" => {
+                    if let Some(d) = Dns::ALL.into_iter().find(|d| d.name() == value) {
+                        settings.dns = d;
+                    }
+                }
                 _ => {}
             }
         }
@@ -90,11 +137,12 @@ impl Settings {
     pub fn serialize(&self) -> String {
         let switch = |on| if on { "on" } else { "off" };
         format!(
-            "search={}\ntheme={}\nadblock={}\nsuspend={}\n",
+            "search={}\ntheme={}\nadblock={}\nsuspend={}\ndns={}\n",
             self.search.name(),
             self.theme.name(),
             switch(self.adblock),
-            switch(self.suspend)
+            switch(self.suspend),
+            self.dns.name()
         )
     }
 }

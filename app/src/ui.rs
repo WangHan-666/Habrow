@@ -1,5 +1,9 @@
 //! Native window, toolbar and tab strip. Everything here runs on the UI thread.
 
+mod actions;
+mod menu;
+mod pages;
+
 use std::{
     cell::{Cell, RefCell},
     path::PathBuf,
@@ -10,8 +14,10 @@ use std::{
 
 use browser_core::{
     adblock::Blocker,
+    browsing,
+    history::History,
     omnibox,
-    settings::{self, Search, Settings, Shortcut, Theme},
+    settings::{self, Dns, Search, Settings, Shortcut, Theme},
 };
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
 use windows::{
@@ -19,9 +25,7 @@ use windows::{
         Foundation::*,
         Graphics::Gdi::*,
         System::{Com::*, LibraryLoader::GetModuleHandleW},
-        UI::{
-            Controls::*, HiDpi::*, Input::KeyboardAndMouse::*, Shell::ShellExecuteW, WindowsAndMessaging::*,
-        },
+        UI::{Controls::*, HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
     },
     core::{HSTRING, Interface, PCWSTR, Result, w},
 };
@@ -30,6 +34,8 @@ use crate::{
     theme::{self, Look, PAINT, Role, Row, Scene, glyph},
     web::{self, Page},
 };
+use actions::{Download, open_downloads_folder};
+use pages::{DOWNLOADS_SECTION, HISTORY_SECTION, SECTIONS, SHORTCUTS_SECTION};
 
 const BACK: u16 = 100;
 const FORWARD: u16 = 101;
@@ -61,10 +67,29 @@ const OPEN_FOLDER: u16 = 123;
 // One id per settings section, in the order of `SECTIONS`.
 const SECTION: u16 = 150;
 
-const SECTIONS: [&str; 7] =
-    ["Ad blocker", "Appearance", "Search engine", "Performance", "Downloads", "Keyboard shortcuts", "About"];
-const SHORTCUTS_SECTION: usize = 5;
-const SETTINGS_URL: &str = "habrow://settings";
+const TAB_RELOAD: u16 = 160;
+const TAB_DUPLICATE: u16 = 161;
+const TAB_PIN: u16 = 162;
+const TAB_MUTE: u16 = 163;
+const TAB_CLOSE_OTHERS: u16 = 164;
+const TAB_CLOSE: u16 = 165;
+const ZOOM_IN: u16 = 166;
+const ZOOM_OUT: u16 = 167;
+const ZOOM_RESET: u16 = 168;
+const HISTORY: u16 = 169;
+const DOWNLOAD_ROW: u16 = 170;
+const CLEAR_HISTORY: u16 = 171;
+const HISTORY_ROW: u16 = 172;
+const DELETE_VISIT: u16 = 173;
+const FILE_OPEN: u16 = 174;
+const FILE_SHOW: u16 = 175;
+const FILE_PAUSE: u16 = 176;
+const FILE_RESUME: u16 = 177;
+const FILE_CANCEL: u16 = 178;
+const FILE_FORGET: u16 = 179;
+const DNS_WITH: u16 = 180;
+/// The five newest downloads in the toolbar menu.
+const RECENT_FILE: u16 = 190;
 const IDLE_BEFORE_SUSPEND: u64 = 5 * 60;
 
 const ENGINE_READY: u32 = WM_APP + 1;
@@ -75,7 +100,7 @@ const RELAYOUT_TIMER: usize = 2;
 const KEYS: &str = "Ctrl+T\tNew tab\nCtrl+W\tClose tab\nCtrl+Tab\tNext tab\nCtrl+Shift+Tab\tPrevious tab\n\
     Ctrl+L\tAddress bar\nCtrl+R\tReload\nAlt+Left\tBack\nAlt+Right\tForward\nCtrl+J\tDownloads\n\
     Ctrl+D\tAdd page to shortcuts\nCtrl+Shift+A\tAd blocker on/off for this site\n\
-    Ctrl+Plus / Ctrl+Minus / Ctrl+0\tZoom";
+    Ctrl+H\tHistory\nCtrl+M\tMute tab\nCtrl+Plus / Minus / 0 or Ctrl+scroll\tZoom";
 
 // Sizes at 96 DPI.
 const STRIP: i32 = 42;
@@ -125,6 +150,11 @@ struct Tab {
     settings: bool,
     hidden_since: Option<Instant>,
     suspended: bool,
+    pinned: bool,
+    muted: bool,
+    audible: bool,
+    /// Zero until the page is zoomed.
+    zoom: f64,
 }
 
 impl Tab {
@@ -148,6 +178,15 @@ struct App {
     /// Sidebar and rows of the settings page, with their command ids.
     page_controls: Vec<(HWND, u16)>,
     section: usize,
+    /// First visible row of a long page, and the list entry behind each row.
+    scroll: usize,
+    row_keys: Vec<usize>,
+    /// The file the open download menu refers to.
+    picked_file: usize,
+    files: Vec<Download>,
+    history: History,
+    history_changed: bool,
+    zoom_chip: HWND,
     suspend_after: Duration,
     settings: Settings,
     shortcuts: Vec<Shortcut>,
@@ -200,6 +239,11 @@ pub fn shortcut(key: u16) -> bool {
         (true, true, false, VK_TAB) => PREVIOUS_TAB,
         (true, true, false, VK_A) => SHIELD,
         (true, false, false, VK_J) => DOWNLOADS,
+        (true, false, false, VK_H) => HISTORY,
+        (true, false, false, VK_M) => TAB_MUTE,
+        (true, _, false, VK_OEM_PLUS | VK_ADD) => ZOOM_IN,
+        (true, _, false, VK_OEM_MINUS | VK_SUBTRACT) => ZOOM_OUT,
+        (true, false, false, VK_0 | VK_NUMPAD0) => ZOOM_RESET,
         (true, false, false, VK_D) => ADD_SHORTCUT,
         (false, false, true, VK_LEFT) => BACK,
         (false, false, true, VK_RIGHT) => FORWARD,
@@ -243,6 +287,9 @@ pub fn controller_ready(tab: u64, controller: ICoreWebView2Controller) {
         tab.creating = false;
         match web::attach(&environment, &controller, tab.id, tab.page.clone()) {
             Ok(view) => {
+                if tab.muted {
+                    web::set_muted(&view, true);
+                }
                 if let Some(popup) = tab.popup.take() {
                     popup.finish(Some(&view));
                 } else {
@@ -282,6 +329,8 @@ pub fn set_title(tab: u64, title: String) {
     with(|app| {
         if let Some(t) = app.tabs.iter_mut().find(|t| t.id == tab) {
             t.title = title;
+            let url = t.page.borrow().url.clone();
+            app.history_changed |= app.history.retitle(&url, &t.title);
             app.refresh();
         }
     });
@@ -292,6 +341,34 @@ pub fn open_popup(args: ICoreWebView2NewWindowRequestedEventArgs, deferral: ICor
     with(|app| {
         app.new_tab(String::new(), Some(popup));
     });
+}
+
+pub fn visited(tab: u64) {
+    with(|app| app.record_visit(tab));
+}
+
+pub fn set_audible(tab: u64, audible: bool) {
+    with(|app| {
+        if let Some(t) = app.tabs.iter_mut().find(|t| t.id == tab) {
+            t.audible = audible;
+            app.refresh();
+        }
+    });
+}
+
+/// Also reports Ctrl+scroll, which WebView2 handles itself.
+pub fn zoom_changed(tab: u64, zoom: f64) {
+    with(|app| {
+        if let Some(t) = app.tabs.iter_mut().find(|t| t.id == tab) {
+            t.zoom = zoom;
+            app.layout();
+            app.refresh();
+        }
+    });
+}
+
+pub fn download_started(operation: ICoreWebView2DownloadOperation, url: String, path: String) {
+    with(|app| app.add_download(operation, url, path));
 }
 
 pub fn close_requested(tab: u64) {
@@ -360,6 +437,7 @@ impl App {
     }
 
     fn activate(&mut self, index: usize) {
+        self.close_download_popups();
         self.active = index;
         for (i, tab) in self.tabs.iter().enumerate() {
             if let Some(controller) = &tab.controller {
@@ -369,6 +447,7 @@ impl App {
         self.shown_address.clear();
         let _ = unsafe { SetWindowTextW(self.address, w!("")) };
         let _ = unsafe { SetWindowTextW(self.search, w!("")) };
+        self.sync_settings();
         self.layout();
         self.ensure_view();
         self.refresh();
@@ -420,12 +499,18 @@ impl App {
         }
     }
 
-    fn submit(&mut self, from: HWND) {
+    fn window_text(&self, control: HWND) -> String {
         let mut buffer = [0u16; 4096];
-        let length = unsafe { GetWindowTextW(from, &mut buffer) } as usize;
-        let input = String::from_utf16_lossy(&buffer[..length]);
-        if input.trim() == SETTINGS_URL {
-            self.open_settings(self.section);
+        let length = unsafe { GetWindowTextW(control, &mut buffer) } as usize;
+        String::from_utf16_lossy(&buffer[..length])
+    }
+
+    fn submit(&mut self, from: HWND) {
+        let input = self.window_text(from);
+        if let Some(section) = pages::section_of(input.trim()) {
+            self.open_settings(section);
+        } else if from == self.search && self.on_page(HISTORY_SECTION) {
+            // The box only filters the list here.
         } else if let Some(url) = omnibox::resolve(&input, self.settings.search.template()) {
             self.navigate(url);
         }
@@ -449,16 +534,24 @@ impl App {
             place(*button, width - caption * (3 - i as i32), 0, caption, px(32));
         }
         // Tabs shrink to fit, leaving room for "+" and a strip to drag the window by.
-        let count = self.tabs.len().max(1) as i32;
-        let space = width - caption * 3 - px(8 + 36 + 60);
+        let pinned = self.tabs.iter().filter(|t| t.pinned).count() as i32;
+        let count = (self.tabs.len() as i32 - pinned).max(1);
+        let pinned_width = px(44);
+        let space = width - caption * 3 - px(8 + 36 + 60) - pinned * pinned_width;
         let tab_width = (space / count).min(px(TAB_WIDTH)).max(px(CLOSE_WIDTH + 8));
         let close = px(CLOSE_WIDTH);
         let top = px(8);
         let mut x = px(8);
         for tab in &self.tabs {
-            place(tab.button, x, top, tab_width - close - px(1), strip - top);
-            place(tab.close, x + tab_width - close - px(1), top, close, strip - top);
-            x += tab_width;
+            let _ = unsafe { ShowWindow(tab.close, if tab.pinned { SW_HIDE } else { SW_SHOW }) };
+            if tab.pinned {
+                place(tab.button, x, top, pinned_width - px(1), strip - top);
+                x += pinned_width;
+            } else {
+                place(tab.button, x, top, tab_width - close - px(1), strip - top);
+                place(tab.close, x + tab_width - close - px(1), top, close, strip - top);
+                x += tab_width;
+            }
         }
         place(self.new_tab, x + px(4), px(11), px(28), px(28));
 
@@ -483,7 +576,11 @@ impl App {
         let secure = self.security().1;
         let start = pill.left + if secure.is_empty() { px(38) } else { px(118) };
         let shield = px(72);
-        place(self.address, start, pill.top + px(7), pill.right - shield - start - px(8), px(20));
+        let zoomed = (self.zoom() - 1.0).abs() > 0.001;
+        let chip = if zoomed { px(56) } else { 0 };
+        place(self.address, start, pill.top + px(7), pill.right - shield - chip - start - px(8), px(20));
+        place(self.zoom_chip, pill.right - shield - chip - px(6), pill.top + px(5), chip, px(24));
+        let _ = unsafe { ShowWindow(self.zoom_chip, if zoomed { SW_SHOW } else { SW_HIDE }) };
         place(self.shield, pill.right - shield - px(4), pill.top + px(3), shield, px(28));
 
         let top = strip + bar;
@@ -495,14 +592,26 @@ impl App {
             right: (width + search_width) / 2,
             bottom: middle + px(6),
         };
-        place(
-            self.search,
-            search_pill.left + px(48),
-            search_pill.top + px(13),
-            search_width - px(66),
-            px(20),
-        );
-        let _ = unsafe { ShowWindow(self.search, if blank { SW_SHOW } else { SW_HIDE }) };
+        let settings = self.tabs.get(self.active).is_some_and(|t| t.settings);
+        let nav = if width >= px(760) { px(220) } else { px(150) };
+        let card = (width - nav - px(64)).min(px(680)).max(px(200));
+        let left = (nav + px(32)).max((width - card) / 2);
+        let filter = self.on_page(HISTORY_SECTION);
+        let filter_pill = RECT {
+            left: left + card - px(300).min(card / 2 + px(40)),
+            top: top + px(14),
+            right: left + card,
+            bottom: top + px(50),
+        };
+        let search_pill = if filter { filter_pill } else { search_pill };
+        if filter {
+            let w = filter_pill.right - filter_pill.left;
+            place(self.search, filter_pill.left + px(40), filter_pill.top + px(8), w - px(52), px(20));
+        } else {
+            let (x, y) = (search_pill.left + px(48), search_pill.top + px(13));
+            place(self.search, x, y, search_width - px(66), px(20));
+        }
+        let _ = unsafe { ShowWindow(self.search, if blank || filter { SW_SHOW } else { SW_HIDE }) };
 
         let (tile_width, tile_height) = (px(112), px(100));
         let columns = ((width - px(40)) / tile_width).clamp(1, 4) as usize;
@@ -514,11 +623,7 @@ impl App {
             let _ = unsafe { ShowWindow(*tile, if blank { SW_SHOW } else { SW_HIDE }) };
         }
 
-        let settings = self.tabs.get(self.active).is_some_and(|t| t.settings);
-        let nav = if width >= px(760) { px(220) } else { px(150) };
-        let card = (width - nav - px(64)).min(px(680)).max(px(200));
-        let left = (nav + px(32)).max((width - card) / 2);
-        let row = if self.section == SHORTCUTS_SECTION { px(32) } else { px(52) };
+        let row = self.row_height();
         let (mut nav_y, mut row_y) = (top + px(64), top + px(64));
         for (control, id) in &self.page_controls {
             if (SECTION..SECTION + SECTIONS.len() as u16).contains(id) {
@@ -541,6 +646,7 @@ impl App {
             p.scene.bar_height = bar;
             p.scene.pill = pill;
             p.scene.new_tab = blank;
+            p.scene.filter = filter;
             p.scene.search_pill = search_pill;
             p.scene.title = RECT {
                 left: 0,
@@ -563,7 +669,8 @@ impl App {
 
     /// Glyph and label describing the connection of the active page.
     fn security(&self) -> (&'static str, &'static str) {
-        let url = self.tabs.get(self.active).map(|t| t.page.borrow().url.clone()).unwrap_or_default();
+        let page = self.tabs.get(self.active).filter(|t| !t.settings);
+        let url = page.map(|t| t.page.borrow().url.clone()).unwrap_or_default();
         if url.starts_with("https://") {
             (glyph::LOCK, "")
         } else if url.starts_with("http://") {
@@ -590,7 +697,8 @@ impl App {
 
     fn refresh(&mut self) {
         let Some(tab) = self.tabs.get(self.active) else { return };
-        let url = if tab.settings { SETTINGS_URL.to_string() } else { tab.page.borrow().url.clone() };
+        let url =
+            if tab.settings { pages::url(self.section).to_string() } else { tab.page.borrow().url.clone() };
         // Only on change, so typing in the address bar is not overwritten.
         if url != self.shown_address {
             let shown = if url == "about:blank" { "" } else { &url };
@@ -620,13 +728,16 @@ impl App {
         }
         for (i, tab) in self.tabs.iter().enumerate() {
             let active = i == self.active;
-            self.look(tab.button, Role::Tab { active }, &tab.title, &tab.title);
+            let role = Role::Tab { active, pinned: tab.pinned, sound: Self::sound(tab) };
+            self.look(tab.button, role, &tab.title, &tab.title);
             self.look(tab.close, Role::TabClose { active }, glyph::CLOSE, "Close tab");
         }
+        let percent = format!("{:.0}%", self.zoom() * 100.0);
+        self.look(self.zoom_chip, Role::Chip, &percent, &format!("Zoom {percent}. Reset"));
         let zoomed = unsafe { IsZoomed(self.window) }.as_bool();
         let maximize = if zoomed { (glyph::RESTORE, "Restore") } else { (glyph::MAXIMIZE, "Maximize") };
         self.look(self.new_tab, Role::Strip, glyph::ADD, "New tab");
-        self.look(self.downloads, Role::Tool, glyph::DOWNLOAD, "Downloads");
+        self.refresh_download_button();
         self.look(self.menu, Role::Menu, "", "Settings and more");
         self.look(self.captions[0], Role::Caption, glyph::MINIMIZE, "Minimize");
         self.look(self.captions[1], Role::Caption, maximize.0, maximize.1);
@@ -729,7 +840,52 @@ impl App {
             }
             NEW_TAB => self.new_tab(String::new(), None),
             CLOSE_TAB => self.close_tab(self.active),
-            DOWNLOADS => self.show_downloads(),
+            DOWNLOADS => self.open_settings(DOWNLOADS_SECTION),
+            HISTORY => self.open_settings(HISTORY_SECTION),
+            CLEAR_HISTORY => {
+                self.history.visits.clear();
+                self.history_changed = true;
+                self.flush_history();
+                self.sync_settings();
+            }
+            HISTORY_ROW => {
+                if let Some(visit) = self.row_key(control).and_then(|i| self.history.visits.get(i)) {
+                    self.navigate(visit.url.clone());
+                }
+            }
+            DELETE_VISIT => {
+                if let Some(index) = self.row_key(control).filter(|i| *i < self.history.visits.len()) {
+                    self.history.visits.remove(index);
+                    self.history_changed = true;
+                    self.flush_history();
+                    self.sync_settings();
+                }
+            }
+            FILE_OPEN..=FILE_FORGET => self.download_action(command, self.picked_file),
+            TAB_RELOAD | TAB_DUPLICATE | TAB_PIN | TAB_MUTE | TAB_CLOSE_OTHERS | TAB_CLOSE => {
+                // From the keyboard there is no target: use the active tab.
+                let index = self.tab_index(control).unwrap_or(self.active);
+                match command {
+                    TAB_DUPLICATE => self.duplicate(index),
+                    TAB_PIN => self.toggle_pin(index),
+                    TAB_MUTE => self.toggle_mute(index),
+                    TAB_CLOSE_OTHERS => self.close_others(index),
+                    TAB_CLOSE => self.close_tab(index),
+                    _ => {
+                        if let Some(view) = &self.tabs[index].view {
+                            let _ = unsafe { view.Reload() };
+                        }
+                    }
+                }
+            }
+            ZOOM_IN => self.set_zoom(Some(true)),
+            ZOOM_OUT => self.set_zoom(Some(false)),
+            ZOOM_RESET => self.set_zoom(None),
+            id if (DNS_WITH..DNS_WITH + Dns::ALL.len() as u16).contains(&id) => {
+                self.settings.dns = Dns::ALL[(id - DNS_WITH) as usize];
+                self.save_settings();
+                self.sync_settings();
+            }
             OPEN_FOLDER => open_downloads_folder(),
             SETTINGS => self.open_settings(self.section),
             SHOW_KEYS => self.open_settings(SHORTCUTS_SECTION),
@@ -806,93 +962,6 @@ impl App {
         self.save("settings.txt", self.settings.serialize());
     }
 
-    fn open_settings(&mut self, section: usize) {
-        self.section = section;
-        match self.tabs.iter().position(|t| t.settings) {
-            Some(index) if index != self.active => self.activate(index),
-            Some(_) => {}
-            None => {
-                self.new_tab(String::new(), None);
-                if let Some(tab) = self.tabs.get_mut(self.active) {
-                    tab.settings = true;
-                    tab.title = "Settings".into();
-                }
-            }
-        }
-        self.sync_settings();
-        self.shown_address.clear();
-        self.refresh();
-        self.layout();
-    }
-
-    /// The rows of the current settings section.
-    fn rows(&self) -> Vec<(u16, String, Row)> {
-        let s = self.settings;
-        let info = |text: &str| (0, text.to_string(), Row::Info);
-        match self.section {
-            0 => vec![
-                (TOGGLE_ADBLOCK, "Block ads and trackers".into(), Row::Switch(s.adblock)),
-                info("Filter lists\tEasyList, EasyPrivacy"),
-                info("Turn off for one site\tCtrl+Shift+A"),
-            ],
-            1 => Theme::ALL
-                .into_iter()
-                .zip(THEME..)
-                .map(|(t, id)| (id, t.name().into(), Row::Choice(t == s.theme)))
-                .collect(),
-            2 => Search::ALL
-                .into_iter()
-                .zip(SEARCH_WITH..)
-                .map(|(e, id)| (id, e.name().into(), Row::Choice(e == s.search)))
-                .collect(),
-            3 => vec![
-                (TOGGLE_SUSPEND, "Pause tabs not used for 5 minutes".into(), Row::Switch(s.suspend)),
-                info("Tabs that are loading or playing sound stay active"),
-            ],
-            4 => vec![(OPEN_FOLDER, "Open downloads folder".into(), Row::Link)],
-            SHORTCUTS_SECTION => KEYS.lines().map(info).collect(),
-            _ => vec![
-                info(concat!("Habrow\t", env!("CARGO_PKG_VERSION"))),
-                info("Web engine\tMicrosoft Edge WebView2"),
-            ],
-        }
-    }
-
-    /// Creates the settings controls, or only repaints them if they are the same
-    /// ones, so that a keyboard user keeps the focus after a change.
-    fn sync_settings(&mut self) {
-        let rows = self.rows();
-        let nav = (0..SECTIONS.len()).map(|i| SECTION + i as u16);
-        let ids: Vec<u16> = nav.chain(rows.iter().map(|r| r.0)).collect();
-        if !self.page_controls.iter().map(|c| c.1).eq(ids.iter().copied()) {
-            for (control, _) in self.page_controls.drain(..) {
-                PAINT.with_borrow_mut(|p| p.looks.remove(&(control.0 as isize)));
-                let _ = unsafe { DestroyWindow(control) };
-            }
-            let style = WS_TABSTOP.0 | BS_PUSHBUTTON as u32;
-            for id in ids {
-                if let Ok(control) = self.child(w!("BUTTON"), w!(""), style, id) {
-                    self.page_controls.push((control, id));
-                }
-            }
-        }
-        for (i, ((control, _), name)) in self.page_controls.iter().zip(SECTIONS).enumerate() {
-            self.look(*control, Role::Nav { selected: i == self.section }, name, name);
-        }
-        for (i, ((control, _), (_, label, kind))) in
-            self.page_controls.iter().skip(SECTIONS.len()).zip(&rows).enumerate()
-        {
-            let role = Role::Row { kind: *kind, first: i == 0, last: i + 1 == rows.len() };
-            let state = match kind {
-                Row::Switch(true) => ", on",
-                Row::Switch(false) => ", off",
-                Row::Choice(true) => ", selected",
-                _ => "",
-            };
-            self.look(*control, role, label, &format!("{}{state}", label.replace('\t', ": ")));
-        }
-    }
-
     /// Pauses tabs that have been out of sight for a while. WebView2 resumes
     /// them as soon as they are shown again.
     fn suspend_idle(&mut self) {
@@ -940,18 +1009,6 @@ impl App {
             self.tiles.push(tile);
         }
         self.layout();
-    }
-
-    /// WebView2's own download panel: progress, pause, open and safety warnings.
-    fn show_downloads(&self) {
-        let view = self.tabs.get(self.active).and_then(|t| t.view.as_ref());
-        let shown = view
-            .and_then(|v| v.cast::<ICoreWebView2_9>().ok())
-            .is_some_and(|v| unsafe { v.OpenDefaultDownloadDialog() }.is_ok());
-        // The panel needs a loaded page. Without one, show the folder instead.
-        if !shown {
-            open_downloads_folder();
-        }
     }
 
     fn engine_ready(&mut self) {
@@ -1056,12 +1113,15 @@ extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM, lpara
             unsafe { SendMessageW(window, WM_SIZE, None, None) };
         }
         WM_SIZE => {
+            menu::close();
             let done = with(|app| {
+                app.close_download_popups();
                 let minimized = unsafe { IsIconic(window) }.as_bool();
                 if let Some(c) = app.tabs.get(app.active).and_then(|t| t.controller.as_ref()) {
                     let _ = unsafe { c.SetIsVisible(!minimized) };
                 }
                 if !minimized {
+                    app.sync_settings();
                     app.layout();
                     app.refresh();
                 }
@@ -1078,20 +1138,20 @@ extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM, lpara
             let dpi = unsafe { GetDpiForWindow(window) } as i32;
             info.ptMinTrackSize = POINT { x: 480 * dpi / 96, y: 320 * dpi / 96 };
         }
-        // Right click or Shift+F10 on a shortcut.
-        WM_CONTEXTMENU => {
-            let control = HWND(wparam.0 as *mut _);
-            if with(|app| app.tiles.contains(&control)) == Some(true) {
-                let chosen = popup_menu(window, control, |menu| {
-                    let _ = unsafe { AppendMenuW(menu, MF_STRING, REMOVE_SHORTCUT as usize, w!("Remove")) };
-                });
-                if chosen != 0 {
-                    run_command(window, chosen, control);
-                }
+        // Right click or Shift+F10.
+        WM_CONTEXTMENU => context_menu(window, HWND(wparam.0 as *mut _), lparam),
+        WM_MOUSEWHEEL => {
+            let notches = i32::from((wparam.0 >> 16) as i16) / WHEEL_DELTA as i32;
+            if key_down(VK_CONTROL) {
+                with(|app| app.set_zoom(Some(notches > 0)));
+            } else {
+                with(|app| app.scroll_page(-3 * notches));
             }
         }
         WM_MOVE => {
+            menu::close();
             with(|app| {
+                app.close_download_popups();
                 for controller in app.tabs.iter().filter_map(|t| t.controller.as_ref()) {
                     let _ = unsafe { controller.NotifyParentWindowPositionChanged() };
                 }
@@ -1103,7 +1163,16 @@ extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM, lpara
         WM_COMMAND => {
             // Controls report other notifications, such as edit changes, here too.
             let id = wparam.0 as u16;
-            if (wparam.0 >> 16) as u32 == BN_CLICKED && id >= BACK {
+            let code = (wparam.0 >> 16) as u32;
+            if code == EN_CHANGE {
+                with(|app| {
+                    if app.on_page(HISTORY_SECTION) && HWND(lparam.0 as *mut _) == app.search {
+                        app.scroll = 0;
+                        app.sync_settings();
+                        app.layout();
+                    }
+                });
+            } else if code == BN_CLICKED && id >= BACK {
                 run_command(window, id, HWND(lparam.0 as *mut _));
             }
         }
@@ -1122,6 +1191,8 @@ extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM, lpara
         WM_TIMER => {
             with(|app| {
                 app.suspend_idle();
+                app.update_downloads();
+                app.flush_history();
                 app.refresh_status();
             });
         }
@@ -1146,7 +1217,10 @@ extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM, lpara
                 app.layout();
             });
         }
-        WM_DESTROY => unsafe { PostQuitMessage(0) },
+        WM_DESTROY => {
+            with(App::flush_history);
+            unsafe { PostQuitMessage(0) };
+        }
         _ => return unsafe { DefWindowProcW(window, message, wparam, lparam) },
     }
     LRESULT(0)
@@ -1167,10 +1241,38 @@ fn run_command(window: HWND, id: u16, control: HWND) {
             let _ = unsafe { PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0)) };
         }
         MENU => {
-            let chosen = popup_menu(window, control, main_menu);
-            if chosen != 0 {
-                run_command(window, chosen, control);
+            if menu::just_closed(HWND::default()) {
+                return;
             }
+            if let Some(anchor) = with(|app| app.menu) {
+                menu::show(window, below(anchor), true, HWND::default(), &main_menu());
+            }
+        }
+        DOWNLOADS if !control.is_invalid() && with(|app| app.downloads == control) == Some(true) => {
+            if !menu::just_closed(control) {
+                if let Some(entries) = with(|app| recent_downloads(app)) {
+                    menu::show(window, below(control), true, control, &entries);
+                }
+            }
+        }
+        DOWNLOAD_ROW => {
+            let entries = with(|app| {
+                app.picked_file = app.row_key(control)?;
+                (app.picked_file < app.files.len()).then(|| app.download_menu(app.picked_file))
+            });
+            if let Some(Some(entries)) = entries {
+                menu::show(window, below(control), true, control, &entries);
+            }
+        }
+        RECENT_FILE..=194 => {
+            with(|app| {
+                app.picked_file = usize::from(id - RECENT_FILE);
+                let index = app.files.len().checked_sub(app.picked_file + 1);
+                if let Some(index) = index {
+                    app.picked_file = index;
+                    app.download_action(FILE_OPEN, index);
+                }
+            });
         }
         _ => {
             with(|app| app.command(id, control));
@@ -1178,48 +1280,82 @@ fn run_command(window: HWND, id: u16, control: HWND) {
     }
 }
 
-/// Shows a menu under `anchor` and returns the chosen id, or 0.
-fn popup_menu(window: HWND, anchor: HWND, fill: impl FnOnce(HMENU)) -> u16 {
-    unsafe {
-        let Ok(menu) = CreatePopupMenu() else { return 0 };
-        fill(menu);
-        let mut area = RECT::default();
-        let _ = GetWindowRect(anchor, &mut area);
-        let chosen = TrackPopupMenu(
-            menu,
-            TPM_RETURNCMD | TPM_RIGHTALIGN | TPM_TOPALIGN,
-            area.right,
-            area.bottom,
-            None,
-            window,
-            None,
-        );
-        let _ = DestroyMenu(menu);
-        chosen.0 as u16
+/// The screen point under the right edge of a control.
+fn below(anchor: HWND) -> POINT {
+    let mut area = RECT::default();
+    let _ = unsafe { GetWindowRect(anchor, &mut area) };
+    POINT { x: area.right, y: area.bottom + 2 }
+}
+
+fn main_menu() -> Vec<menu::Entry> {
+    use menu::{Entry::Line, item};
+    vec![
+        item(NEW_TAB, glyph::ADD, "New tab", "Ctrl+T"),
+        Line,
+        item(HISTORY, glyph::HISTORY, "History", "Ctrl+H"),
+        item(DOWNLOADS, glyph::DOWNLOAD, "Downloads", "Ctrl+J"),
+        item(ADD_SHORTCUT, glyph::PIN, "Add page to shortcuts", "Ctrl+D"),
+        Line,
+        item(ZOOM_IN, glyph::ZOOM_IN, "Zoom in", "Ctrl++"),
+        item(ZOOM_OUT, glyph::ZOOM_OUT, "Zoom out", "Ctrl+-"),
+        item(ZOOM_RESET, glyph::SEARCH, "Actual size", "Ctrl+0"),
+        Line,
+        item(SHIELD, glyph::SHIELD, "Ad blocker on/off for this site", "Ctrl+Shift+A"),
+        item(SETTINGS, glyph::SETTINGS, "Settings", ""),
+        item(SHOW_KEYS, glyph::KEYBOARD, "Keyboard shortcuts", ""),
+        Line,
+        item(QUIT, glyph::CLOSE, "Exit", ""),
+    ]
+}
+
+fn recent_downloads(app: &mut App) -> Vec<menu::Entry> {
+    let mut entries: Vec<_> = (0..app.files.len())
+        .rev()
+        .take(5)
+        .zip(RECENT_FILE..)
+        .map(|(i, id)| menu::item(id, glyph::OPEN, &app.download_summary(i), ""))
+        .collect();
+    if entries.is_empty() {
+        entries.push(menu::item(OPEN_FOLDER, glyph::FOLDER, "Open downloads folder", ""));
+    } else {
+        entries.push(menu::Entry::Line);
     }
+    entries.push(menu::item(DOWNLOADS, glyph::DOWNLOAD, "Show all downloads", "Ctrl+J"));
+    entries
 }
 
-fn main_menu(menu: HMENU) {
-    let item = |id: u16, label: PCWSTR| {
-        let _ = unsafe { AppendMenuW(menu, MF_STRING, id as usize, label) };
-    };
-    let line = || {
-        let _ = unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, None) };
-    };
-    item(NEW_TAB, w!("New tab\tCtrl+T"));
-    item(DOWNLOADS, w!("Downloads\tCtrl+J"));
-    item(ADD_SHORTCUT, w!("Add page to shortcuts\tCtrl+D"));
-    item(SHIELD, w!("Ad blocker on/off for this site\tCtrl+Shift+A"));
-    line();
-    item(SETTINGS, w!("Settings"));
-    item(SHOW_KEYS, w!("Keyboard shortcuts"));
-    line();
-    item(QUIT, w!("Exit"));
-}
-
-fn open_downloads_folder() {
-    unsafe {
-        ShellExecuteW(None, w!("open"), w!("shell:Downloads"), None, None, SW_SHOWNORMAL);
+fn context_menu(window: HWND, control: HWND, lparam: LPARAM) {
+    use menu::{Entry::Line, item};
+    let entries = with(|app| {
+        if let Some(index) = app.tab_index(control) {
+            let tab = &app.tabs[index];
+            let pin = if tab.pinned { "Unpin tab" } else { "Pin tab" };
+            let mute = if tab.muted { "Unmute tab" } else { "Mute tab" };
+            let speaker = if tab.muted { glyph::VOLUME } else { glyph::MUTE };
+            Some(vec![
+                item(TAB_RELOAD, glyph::RELOAD, "Reload", "Ctrl+R"),
+                item(TAB_DUPLICATE, glyph::COPY, "Duplicate", ""),
+                item(TAB_PIN, glyph::PIN, pin, ""),
+                item(TAB_MUTE, speaker, mute, "Ctrl+M"),
+                Line,
+                item(TAB_CLOSE, glyph::CLOSE, "Close tab", "Ctrl+W"),
+                item(TAB_CLOSE_OTHERS, glyph::CLOSE, "Close other tabs", ""),
+            ])
+        } else if app.tiles.contains(&control) {
+            Some(vec![item(REMOVE_SHORTCUT, glyph::CLOSE, "Remove", "")])
+        } else if app.page_controls.iter().any(|c| c.0 == control && c.1 == HISTORY_ROW) {
+            Some(vec![item(DELETE_VISIT, glyph::CLOSE, "Delete from history", "")])
+        } else {
+            None
+        }
+    });
+    if let Some(Some(entries)) = entries {
+        let mut at = POINT { x: lparam.0 as i16 as i32, y: (lparam.0 >> 16) as i16 as i32 };
+        if lparam.0 == -1 {
+            // From the keyboard there is no pointer position.
+            at = below(control);
+        }
+        menu::show(window, at, false, control, &entries);
     }
 }
 
@@ -1232,6 +1368,22 @@ impl App {
         let font = PAINT.with_borrow(|p| p.fonts.field);
         for edit in [self.address, self.search] {
             unsafe { SendMessageW(edit, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1))) };
+        }
+    }
+}
+
+/// The web engine reads its DNS setting from the profile when it starts.
+fn apply_dns(profile: &std::path::Path, dns: Dns) {
+    let folder = profile.join("EBWebView");
+    let file = folder.join("Local State");
+    let existing = std::fs::read_to_string(&file).ok();
+    // The override lets the test prove that the setting is obeyed.
+    let test = std::env::var("HABROW_DNS_TEMPLATE").ok();
+    let template = test.as_deref().or(dns.template());
+    if let Some(text) = browsing::dns_preference(existing.as_deref(), template) {
+        let saved = std::fs::create_dir_all(&folder).and_then(|()| std::fs::write(&file, text));
+        if let Err(error) = saved {
+            error_box(&format!("Could not apply the DNS setting: {error}"));
         }
     }
 }
@@ -1251,6 +1403,7 @@ pub fn run() -> Result<()> {
         };
         let _ = InitCommonControlsEx(&classes);
         theme::start();
+        menu::register()?;
 
         let instance: HINSTANCE = GetModuleHandleW(None)?.into();
         let class = WNDCLASSW {
@@ -1310,6 +1463,13 @@ pub fn run() -> Result<()> {
             tiles: Vec::new(),
             page_controls: Vec::new(),
             section: 0,
+            scroll: 0,
+            row_keys: Vec::new(),
+            picked_file: 0,
+            files: actions::load_downloads(&read("downloads.txt")),
+            history: History::parse(&read("history.txt")),
+            history_changed: false,
+            zoom_chip: child(w!("BUTTON"), w!("Zoom"), button, ZOOM_RESET)?,
             suspend_after: Duration::from_secs(
                 std::env::var("HABROW_SUSPEND_SECS")
                     .ok()
@@ -1352,7 +1512,9 @@ pub fn run() -> Result<()> {
                 }
             })
         });
-        web::create_environment(&data_dir.join("profile").to_string_lossy())?;
+        let profile = data_dir.join("profile");
+        apply_dns(&profile, saved.dns);
+        web::create_environment(&profile.to_string_lossy())?;
 
         let mut message = MSG::default();
         while GetMessageW(&mut message, None, 0, 0).as_bool() {
@@ -1374,6 +1536,12 @@ pub fn run() -> Result<()> {
                 if shortcut(message.wParam.0 as u16) {
                     continue;
                 }
+            }
+            if let Some(popup) = menu::window()
+                && (message.hwnd == popup || IsChild(popup, message.hwnd).as_bool())
+                && IsDialogMessageW(popup, &message).as_bool()
+            {
+                continue;
             }
             if !IsDialogMessageW(window, &message).as_bool() {
                 let _ = TranslateMessage(&message);

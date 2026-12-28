@@ -89,8 +89,14 @@ fn rejects_bad_downloads() {
 
 #[test]
 fn settings_round_trip_and_damage() {
-    use browser_core::settings::{Search, Settings, Theme};
-    let s = Settings { search: Search::Bing, theme: Theme::Dark, adblock: false, suspend: false };
+    use browser_core::settings::{Dns, Search, Settings, Theme};
+    let s = Settings {
+        search: Search::Bing,
+        theme: Theme::Dark,
+        adblock: false,
+        suspend: false,
+        dns: Dns::Quad9,
+    };
     assert_eq!(Settings::parse(&s.serialize()), s);
     assert_eq!(Settings::parse("junk\nsearch=Nope\nadblock=???"), Settings::default());
 }
@@ -109,4 +115,51 @@ fn shortcuts() {
     }
     assert_eq!(list.len(), MAX_SHORTCUTS);
     assert!(parse_shortcuts("file:///x\ty\nbroken").is_empty());
+}
+
+#[test]
+fn history_records_searches_and_survives_damage() {
+    use browser_core::history::{History, MAX_VISITS};
+    let mut h = History::default();
+    assert!(!h.record("file:///c:/x", "no", 1));
+    assert!(h.record("https://a.example/", "Alpha\tpage", 1));
+    assert!(h.record("https://a.example/", "Alpha", 2));
+    assert!(h.record("https://b.example/", "Beta", 3));
+    assert_eq!(h.visits.len(), 2);
+    assert!(h.retitle("https://b.example/", "Bravo"));
+    assert_eq!(h.search("alpha"), [0]);
+    assert_eq!(h.search(""), [1, 0]);
+    let again = History::parse(&format!("junk\n{}x\ty\n", h.serialize()));
+    assert_eq!(again.visits, h.visits);
+    for i in 0..MAX_VISITS + 5 {
+        h.record(&format!("https://{i}.example/"), "", i as u64);
+    }
+    assert_eq!(h.visits.len(), MAX_VISITS);
+}
+
+#[test]
+fn risky_files_sizes_and_zoom() {
+    use browser_core::browsing::*;
+    for name in ["a.exe", "a.EXE", "a.pdf.scr", "a.exe. ", r"C:\d\a.msi"] {
+        assert!(is_risky(name), "{name}");
+    }
+    for name in ["a.pdf", "a.zip", "exe", r"C:\a.exe\photo.jpg"] {
+        assert!(!is_risky(name), "{name}");
+    }
+    assert_eq!(format_size(500), "500 B");
+    assert_eq!(format_size(1_572_864), "1.5 MB");
+    assert_eq!(zoom_step(1.0, true), 1.1);
+    assert_eq!(zoom_step(1.0, false), 0.9);
+    assert_eq!(zoom_step(5.0, true), 5.0);
+}
+
+#[test]
+fn dns_preference_keeps_other_settings() {
+    use browser_core::browsing::dns_preference;
+    let set = dns_preference(Some(r#"{"other":1}"#), Some("https://d.example/q")).unwrap();
+    assert!(set.contains(r#""other":1"#) && set.contains(r#""mode":"secure""#));
+    assert_eq!(dns_preference(Some(&set), Some("https://d.example/q")), None);
+    assert_eq!(dns_preference(Some(&set), None).unwrap(), r#"{"other":1}"#);
+    assert_eq!(dns_preference(None, None), None);
+    assert_eq!(dns_preference(Some("not json"), Some("https://d.example/q")), None);
 }

@@ -16,6 +16,18 @@ use windows::{
 
 /// Segoe MDL2 Assets code points, present on Windows 10 and 11.
 pub mod glyph {
+    pub const HISTORY: &str = "\u{E81C}";
+    pub const PIN: &str = "\u{E718}";
+    pub const COPY: &str = "\u{E8C8}";
+    pub const VOLUME: &str = "\u{E767}";
+    pub const MUTE: &str = "\u{E74F}";
+    pub const SETTINGS: &str = "\u{E713}";
+    pub const KEYBOARD: &str = "\u{E765}";
+    pub const ZOOM_IN: &str = "\u{E8A3}";
+    pub const ZOOM_OUT: &str = "\u{E71F}";
+    pub const FOLDER: &str = "\u{E8B7}";
+    pub const OPEN: &str = "\u{E8A5}";
+    pub const PAUSE: &str = "\u{E769}";
     pub const BACK: &str = "\u{E72B}";
     pub const FORWARD: &str = "\u{E72A}";
     pub const RELOAD: &str = "\u{E72C}";
@@ -99,7 +111,17 @@ pub enum Role {
     CaptionClose,
     Tab {
         active: bool,
+        pinned: bool,
+        sound: Sound,
     },
+    MenuItem {
+        icon: &'static str,
+        hint: &'static str,
+    },
+    /// The zoom level in the address bar.
+    Chip,
+    /// The toolbar button, with the percentage of the running download.
+    Download(Option<u8>),
     TabClose {
         active: bool,
     },
@@ -120,11 +142,21 @@ pub enum Role {
     },
 }
 
+#[derive(Clone, Copy, PartialEq, Default)]
+pub enum Sound {
+    #[default]
+    Silent,
+    Playing,
+    Muted,
+}
+
 #[derive(Clone, Copy, PartialEq)]
 pub enum Row {
     Switch(bool),
     Choice(bool),
     Link,
+    /// A download under way.
+    Progress(u8),
     /// Text only. A tab splits it into two columns.
     Info,
 }
@@ -145,6 +177,8 @@ pub struct Scene {
     /// Glyph and label at the start of the address bar.
     pub security: (&'static str, &'static str),
     pub new_tab: bool,
+    /// The search box filters the history list.
+    pub filter: bool,
     pub search_pill: RECT,
     pub title: RECT,
     pub subtitle: String,
@@ -354,7 +388,7 @@ pub fn draw_button(draw: &NMCUSTOMDRAW) -> bool {
                 fill(dc, r, back);
                 text(dc, &look.text, r, p.fonts.small_icon, ink, center);
             }
-            Role::Tab { active } | Role::TabClose { active } => {
+            Role::Tab { active, .. } | Role::TabClose { active } => {
                 let close = matches!(look.role, Role::TabClose { .. });
                 let back = if active {
                     c.bar
@@ -378,9 +412,32 @@ pub fn draw_button(draw: &NMCUSTOMDRAW) -> bool {
                     }
                     text(dc, glyph::CLOSE, r, p.fonts.small_icon, c.muted, center);
                 } else {
-                    let label = RECT { left: r.left + px(14), ..r };
                     let ink = if active { c.text } else { c.muted };
-                    text(dc, &look.text, label, p.fonts.ui, ink, DT_LEFT | DT_END_ELLIPSIS);
+                    let Role::Tab { pinned, sound, .. } = look.role else { return true };
+                    let speaker = match sound {
+                        Sound::Silent => None,
+                        Sound::Playing => Some(glyph::VOLUME),
+                        Sound::Muted => Some(glyph::MUTE),
+                    };
+                    if pinned {
+                        // Its own width only, not the part borrowed for the shape.
+                        match speaker {
+                            Some(icon) => text(dc, icon, r, p.fonts.icon, ink, center),
+                            None => {
+                                let initial: String =
+                                    look.text.chars().take(1).flat_map(char::to_uppercase).collect();
+                                text(dc, &initial, r, p.fonts.ui, ink, center);
+                            }
+                        }
+                    } else {
+                        let mut label = RECT { left: r.left + px(14), ..r };
+                        if let Some(icon) = speaker {
+                            let area = RECT { left: r.right - px(20), ..r };
+                            text(dc, icon, area, p.fonts.icon, ink, center);
+                            label.right = area.left - px(2);
+                        }
+                        text(dc, &look.text, label, p.fonts.ui, ink, DT_LEFT | DT_END_ELLIPSIS);
+                    }
                 }
             }
             Role::Menu => {
@@ -443,7 +500,14 @@ pub fn draw_button(draw: &NMCUSTOMDRAW) -> bool {
                         c.hover,
                     );
                 }
-                let area = RECT { left: r.left + px(20), right: r.right - px(20), ..r };
+                let mut area = RECT { left: r.left + px(20), right: r.right - px(20), ..r };
+                if let Row::Progress(percent) = kind {
+                    let track = RECT { top: r.bottom - px(10), bottom: r.bottom - px(6), ..area };
+                    round(dc, track, px(2), c.faint, true);
+                    let done = (track.right - track.left) * i32::from(percent) / 100;
+                    round(dc, RECT { right: track.left + done.max(px(4)), ..track }, px(2), c.accent, true);
+                    area.bottom -= px(8);
+                }
                 let (label, value) = look.text.split_once('\t').unwrap_or((&look.text, ""));
                 let room = RECT { right: area.right - px(56), ..area };
                 let label_area = if value.is_empty() { room } else { area };
@@ -470,7 +534,43 @@ pub fn draw_button(draw: &NMCUSTOMDRAW) -> bool {
                         }
                     }
                     Row::Link => text(dc, glyph::FORWARD, area, p.fonts.small_icon, c.muted, DT_RIGHT),
-                    Row::Info => {}
+                    Row::Info | Row::Progress(_) => {}
+                }
+            }
+            Role::MenuItem { icon, hint } => {
+                fill(dc, r, c.card);
+                if hot || down || focused {
+                    fill(dc, r, c.hover);
+                }
+                let area = RECT { left: r.left + px(14), right: r.left + px(34), ..r };
+                text(dc, icon, area, p.fonts.icon, c.muted, center);
+                let hint_room = if hint.is_empty() { px(14) } else { px(96) };
+                let label = RECT { left: area.right + px(14), right: r.right - hint_room, ..r };
+                text(dc, &look.text, label, p.fonts.ui, c.text, DT_LEFT | DT_END_ELLIPSIS);
+                text(dc, hint, RECT { right: r.right - px(16), ..r }, p.fonts.ui, c.muted, DT_RIGHT);
+            }
+            Role::Chip => {
+                fill(dc, r, c.field);
+                round(dc, r, px(12), if hot || down || focused { c.pressed } else { c.hover }, true);
+                text(dc, &look.text, r, p.fonts.ui, c.text, center);
+            }
+            Role::Download(progress) => {
+                fill(dc, r, c.bar);
+                if hot || down || focused {
+                    round(dc, r, px(16), if down { c.pressed } else { c.hover }, true);
+                }
+                let ink = if progress.is_some() { c.accent } else { c.muted };
+                text(dc, &look.text, r, p.fonts.icon, ink, center);
+                if let Some(percent) = progress {
+                    let track = RECT {
+                        left: r.left + px(6),
+                        top: r.bottom - px(5),
+                        right: r.right - px(6),
+                        bottom: r.bottom - px(2),
+                    };
+                    round(dc, track, px(1), c.faint, true);
+                    let done = (track.right - track.left) * i32::from(percent) / 100;
+                    round(dc, RECT { right: track.left + done.max(px(3)), ..track }, px(1), c.accent, true);
                 }
             }
             Role::Shield => {
@@ -521,6 +621,13 @@ pub fn paint_window(client: RECT, screen: HDC) {
             text(dc, s.section, s.section_title, p.fonts.field, c.text, DT_LEFT);
         }
 
+        if s.filter {
+            round(dc, s.search_pill, px(18), c.field, true);
+            let right = s.search_pill.left + px(36);
+            let icon_area = RECT { left: s.search_pill.left + px(8), right, ..s.search_pill };
+            text(dc, glyph::SEARCH, icon_area, p.fonts.icon, c.muted, DT_CENTER);
+        }
+
         if s.new_tab {
             text(dc, "Habrow", s.title, p.fonts.title, c.text, DT_CENTER);
             round(dc, s.search_pill, px(23), c.field, true);
@@ -539,6 +646,22 @@ pub fn paint_window(client: RECT, screen: HDC) {
         SelectObject(dc, old);
         let _ = DeleteObject(bitmap.into());
         let _ = DeleteDC(dc);
+    });
+}
+
+/// Background, border and separators of the drop-down menu.
+pub fn paint_menu(dc: HDC, client: RECT, lines: &[i32]) {
+    PAINT.with_borrow(|p| {
+        let c = p.palette;
+        fill(dc, client, c.card);
+        for &y in lines {
+            fill(dc, RECT { top: y, bottom: y + 1, ..client }, c.hover);
+        }
+        unsafe {
+            let brush = CreateSolidBrush(color(c.hover));
+            FrameRect(dc, &client, brush);
+            let _ = DeleteObject(brush.into());
+        }
     });
 }
 

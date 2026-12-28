@@ -2,6 +2,7 @@
 
 use std::{cell::RefCell, rc::Rc};
 
+use browser_core::browsing;
 use webview2_com::{Microsoft::Web::WebView2::Win32::*, *};
 use windows::{
     Win32::{Foundation::HWND, System::Com::IStream},
@@ -145,8 +146,11 @@ pub fn attach(
         )?;
 
         view.add_NavigationCompleted(
-            &NavigationCompletedEventHandler::create(Box::new(move |_, _| {
+            &NavigationCompletedEventHandler::create(Box::new(move |_, args| {
                 ui::set_loading(tab, false);
+                if args.is_some_and(|args| flag(|v| args.IsSuccess(v))) {
+                    ui::visited(tab);
+                }
                 Ok(())
             })),
             &mut token,
@@ -223,8 +227,53 @@ pub fn attach(
             &mut token,
         )?;
 
+        controller.add_ZoomFactorChanged(
+            &ZoomFactorChangedEventHandler::create(Box::new(move |controller, _| {
+                if let Some(controller) = controller {
+                    let mut zoom = 1.0;
+                    controller.ZoomFactor(&mut zoom)?;
+                    ui::zoom_changed(tab, zoom);
+                }
+                Ok(())
+            })),
+            &mut token,
+        )?;
+
+        if let Ok(view) = view.cast::<ICoreWebView2_8>() {
+            view.add_IsDocumentPlayingAudioChanged(
+                &IsDocumentPlayingAudioChangedEventHandler::create(Box::new(move |view, _| {
+                    let view = view.and_then(|v| v.cast::<ICoreWebView2_8>().ok());
+                    if let Some(view) = view {
+                        ui::set_audible(tab, flag(|v| view.IsDocumentPlayingAudio(v)));
+                    }
+                    Ok(())
+                })),
+                &mut token,
+            )?;
+        }
+
+        if let Ok(view) = view.cast::<ICoreWebView2_4>() {
+            view.add_DownloadStarting(
+                &DownloadStartingEventHandler::create(Box::new(move |_, args| {
+                    let Some(args) = args else { return Ok(()) };
+                    let operation = args.DownloadOperation()?;
+                    let path = text(|v| args.ResultFilePath(v));
+                    let url = text(|v| operation.Uri(v));
+                    // Files that can run code keep WebView2's panel and its warnings.
+                    if !browsing::is_risky(&path) {
+                        args.SetHandled(true)?;
+                    }
+                    ui::download_started(operation, url, path);
+                    Ok(())
+                })),
+                &mut token,
+            )?;
+        }
+
         // The status bar is ours; WebView2's own would overlap the page.
-        view.Settings()?.cast::<ICoreWebView2Settings>()?.SetIsStatusBarEnabled(false)?;
+        let settings = view.Settings()?;
+        settings.SetIsStatusBarEnabled(false)?;
+        settings.SetIsZoomControlEnabled(true)?;
         Ok(view)
     }
 }
@@ -238,6 +287,12 @@ pub fn try_suspend(view: &ICoreWebView2) -> bool {
         }
         let done = TrySuspendCompletedHandler::create(Box::new(|_, _| Ok(())));
         view.cast::<ICoreWebView2_3>().and_then(|v| v.TrySuspend(&done)).is_ok()
+    }
+}
+
+pub fn set_muted(view: &ICoreWebView2, muted: bool) {
+    if let Ok(view) = view.cast::<ICoreWebView2_8>() {
+        let _ = unsafe { view.SetIsMuted(muted) };
     }
 }
 
