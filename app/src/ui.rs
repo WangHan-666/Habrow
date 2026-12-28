@@ -20,6 +20,7 @@ use browser_core::{
     settings::{self, Dns, Search, Settings, Shortcut, Theme},
 };
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
+use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::{
     Win32::{
         Foundation::*,
