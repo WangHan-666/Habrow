@@ -63,7 +63,7 @@ const DARK: Palette = Palette {
     strip: 0x202124,
     bar: 0x35363A,
     field: 0x202124,
-    page: 0x202124,
+    page: 0x2B2C2F,
     text: 0xE8EAED,
     muted: 0x9AA0A6,
     faint: 0x5F6368,
