@@ -66,12 +66,28 @@ Set-Content "$site/page.html" '<title>Test page</title><link rel="icon" href="ic
 $icon = New-Object System.Drawing.Bitmap 32, 32
 [System.Drawing.Graphics]::FromImage($icon).Clear([System.Drawing.Color]::OrangeRed)
 $icon.Save("$site/icon.png")
+# The policy forbids styles from the page, which the hiding rules must get past.
+Set-Content "$site/cosmetic.html" @'
+<meta http-equiv="Content-Security-Policy" content="style-src 'none'">
+<div class="habrow-test-ad">generic ad</div><div class="habrow-site-box">site ad</div><div class="keep">text</div>
+<script>setTimeout(() => {
+  const v = s => getComputedStyle(document.querySelector(s)).display === 'none' ? 'hidden' : 'shown'
+  document.title = [v('.habrow-test-ad'), v('.habrow-site-box'), v('.keep')].join(' ')
+}, 3000)</script>
+'@
+$visit = "<script>const s = localStorage.getItem('v') ? 'seen' : 'fresh'; localStorage.setItem('v', '1'); document.title = s + ' visit'</script>"
+Set-Content "$site/visit.html" $visit
+Set-Content "$site/secret.html" '<title>Secret page</title>'
 foreach ($name in 'habrow-data.bin', 'habrow-setup.exe') {
     [IO.File]::WriteAllBytes("$site/$name", (New-Object byte[] 3000000))
 }
 $server = Start-Process python -ArgumentList '-m', 'http.server', '8765', '--bind', '127.0.0.1', '--directory', $site -PassThru
 $env:HABROW_DATA_DIR = Join-Path $env:RUNNER_TEMP 'habrow-features'
 $downloads = Join-Path $env:USERPROFILE 'Downloads'
+# Small lists of our own, fresh enough that nothing is downloaded over them.
+New-Item -ItemType Directory -Force "$env:HABROW_DATA_DIR/filters" | Out-Null
+Set-Content "$env:HABROW_DATA_DIR/filters/easylist.txt" "[Adblock Plus 2.0]`n##.habrow-test-ad`n127.0.0.1##.habrow-site-box"
+Set-Content "$env:HABROW_DATA_DIR/filters/easyprivacy.txt" '[Adblock Plus 2.0]'
 Start-Browser 'http://127.0.0.1:8765/page.html'
 
 function TextOf($edit) {
@@ -238,6 +254,55 @@ Capture 'dns'
 Press (Named 'Settings and more')[0].Handle
 Capture 'main-menu'
 Keys '{ESC}'
+
+function Title($process) { $process.Refresh(); $process.MainWindowTitle }
+function Go($url) { Keys '^l'; Keys "$url{ENTER}"; Start-Sleep -Seconds 3 }
+Keys '^t'
+Go 'http://127.0.0.1:8765/cosmetic.html'
+Start-Sleep -Seconds 3
+Check ((Title $p) -eq 'hidden hidden shown - Habrow') "ad elements are hidden ($(Title $p))"
+Go 'http://127.0.0.1:8765/visit.html'
+Go 'http://127.0.0.1:8765/visit.html?again'
+Check ((Title $p) -eq 'seen visit - Habrow') "normal window keeps site data ($(Title $p))"
+
+function Open-Private {
+    Keys '^+n'
+    Start-Sleep -Seconds 10
+    $new = Get-Process habrow | Where-Object Id -ne $script:p.Id | Select-Object -First 1
+    if ($new) {
+        $script:main = $script:window
+        $script:window = $new.MainWindowHandle
+        [U]::ShowWindow($script:window, 3) | Out-Null
+        Start-Sleep -Seconds 2
+    }
+    $new
+}
+function Close-Private($process) {
+    [U]::PostMessage($script:window, 0x10, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
+    $process.WaitForExit(10000) | Out-Null
+    $script:window = $script:main
+}
+$private = Open-Private
+Check ($null -ne $private) 'Ctrl+Shift+N opens a private window'
+if ($private) {
+    Check ((Title $private) -like '*(Private)') "the window says it is private ($(Title $private))"
+    Capture 'private-newtab'
+    Go 'http://127.0.0.1:8765/visit.html'
+    Check ((Title $private) -eq 'fresh visit - Habrow (Private)') "private window does not see normal site data ($(Title $private))"
+    Go 'http://127.0.0.1:8765/secret.html'
+    Check ((Title $private) -eq 'Secret page - Habrow (Private)') "private page loads ($(Title $private))"
+    Capture 'private-page'
+    Close-Private $private
+    Start-Sleep -Seconds 3
+    $kept = Get-Content "$env:HABROW_DATA_DIR/history.txt" -Raw
+    Check ($kept -like '*visit.html*' -and $kept -notlike '*secret.html*') 'private pages are not in the history file'
+    $private = Open-Private
+    if ($private) {
+        Go 'http://127.0.0.1:8765/visit.html'
+        Check ((Title $private) -eq 'fresh visit - Habrow (Private)') "site data is gone after the private window closed ($(Title $private))"
+        Close-Private $private
+    }
+}
 Stop-Process -Id $p.Id
 Stop-Process -Id $server.Id
 

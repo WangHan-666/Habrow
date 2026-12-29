@@ -14,7 +14,7 @@ use std::{
 };
 
 use browser_core::{
-    adblock::Blocker,
+    adblock::{Blocker, Cosmetic},
     browsing,
     history::History,
     omnibox,
@@ -76,6 +76,7 @@ const EDIT_COPY: u16 = 202;
 const EDIT_PASTE: u16 = 203;
 const EDIT_DELETE: u16 = 204;
 const EDIT_ALL: u16 = 205;
+const NEW_PRIVATE: u16 = 206;
 
 const TAB_RELOAD: u16 = 160;
 const TAB_DUPLICATE: u16 = 161;
@@ -109,7 +110,7 @@ const APPLY_THEME: u32 = WM_APP + 2;
 const INPUT_LEFT: u32 = WM_APP + 3;
 const RELAYOUT_TIMER: usize = 2;
 
-const KEYS: &str = "Ctrl+T\tNew tab\nCtrl+W\tClose tab\nCtrl+Tab\tNext tab\nCtrl+Shift+Tab\tPrevious tab\n\
+const KEYS: &str = "Ctrl+T\tNew tab\nCtrl+Shift+N\tNew private window\nCtrl+W\tClose tab\nCtrl+Tab\tNext tab\nCtrl+Shift+Tab\tPrevious tab\n\
     Ctrl+L\tAddress bar\nCtrl+R\tReload\nAlt+Left\tBack\nAlt+Right\tForward\nCtrl+J\tDownloads\n\
     Ctrl+D\tAdd page to shortcuts\nCtrl+Shift+A\tAd blocker on/off for this site\n\
     Ctrl+H\tHistory\nCtrl+M\tMute tab\nCtrl+Plus / Minus / 0 or Ctrl+scroll\tZoom";
@@ -207,6 +208,8 @@ struct App {
     active: usize,
     next_id: u64,
     data_dir: PathBuf,
+    /// A private window: nothing about where it goes is written to disk.
+    private: bool,
     engines: mpsc::Receiver<Blocker>,
     shown_address: String,
 }
@@ -250,6 +253,7 @@ pub fn shortcut(key: u16) -> bool {
         (true, false, false, VK_TAB) => NEXT_TAB,
         (true, true, false, VK_TAB) => PREVIOUS_TAB,
         (true, true, false, VK_A) => SHIELD,
+        (true, true, false, VK_N) => NEW_PRIVATE,
         (true, false, false, VK_J) => DOWNLOADS,
         (true, false, false, VK_H) => HISTORY,
         (true, false, false, VK_M) => TAB_MUTE,
@@ -270,6 +274,17 @@ pub fn should_block(url: &str, source: &str, top: &str, kind: &str, method: &str
         return false;
     }
     BLOCKER.with_borrow_mut(|b| b.as_mut().is_some_and(|b| b.should_block(url, source, top, kind, method)))
+}
+
+pub fn cosmetic(url: &str) -> Option<Cosmetic> {
+    if !ADBLOCK_ON.get() {
+        return None;
+    }
+    BLOCKER.with_borrow(|b| b.as_ref()?.cosmetic(url))
+}
+
+pub fn generic_css(cosmetic: &Cosmetic, report: &str) -> String {
+    BLOCKER.with_borrow(|b| b.as_ref().map(|b| b.generic_css(cosmetic, report)).unwrap_or_default())
 }
 
 pub fn environment_ready(environment: ICoreWebView2Environment) {
@@ -650,7 +665,7 @@ impl App {
         let wanted = !tab.page.borrow().url.is_empty() || tab.popup.is_some();
         if wanted && !tab.creating && tab.controller.is_none() {
             tab.creating = true;
-            if let Err(error) = web::create_controller(environment, self.window, tab.id) {
+            if let Err(error) = web::create_controller(environment, self.window, tab.id, self.private) {
                 tab.creating = false;
                 webview_failed(Some(error));
             }
@@ -768,7 +783,8 @@ impl App {
         // The ad blocker button sits just after the address bar, which is centred and
         // capped so that it does not stretch across a wide window.
         let shield = px(36);
-        let (from, to) = (x + px(6), menu_left - size - px(10) - shield);
+        let badge = if self.private { px(72) } else { 0 };
+        let (from, to) = (x + px(6), menu_left - size - px(10) - shield - badge);
         let wide = (to - from).clamp(0, px(640));
         let left = ((width - wide) / 2).min(to - wide).max(from);
         let pill = RECT { left, top: strip + px(6), right: left + wide, bottom: strip + px(40) };
@@ -850,6 +866,12 @@ impl App {
             p.scene.strip_height = strip;
             p.scene.bar_height = bar;
             p.scene.pill = pill;
+            p.scene.private = if badge == 0 {
+                RECT::default()
+            } else {
+                let right = menu_left - size - px(8);
+                RECT { left: right - badge, top: pill.top + px(5), right, bottom: pill.bottom - px(5) }
+            };
             p.scene.new_tab = blank;
             p.scene.filter = filter;
             p.scene.search_pill = search_pill;
@@ -922,7 +944,14 @@ impl App {
                     let _ = EnableWindow(button, enabled);
                 }
             }
-            let _ = SetWindowTextW(self.window, &HSTRING::from(format!("{} - Habrow", tab.title)));
+            let _ = SetWindowTextW(
+                self.window,
+                &HSTRING::from(format!(
+                    "{} - Habrow{}",
+                    tab.title,
+                    if self.private { " (Private)" } else { "" }
+                )),
+            );
         }
         for (button, (id, _, picture)) in self.tools.iter().zip(TOOLS) {
             let (picture, name) = match id {
@@ -980,6 +1009,7 @@ impl App {
         let loading = tab.loading;
         let security = self.security();
         let subtitle = match total {
+            _ if self.private => "History and site data are not kept. Downloaded files stay.".to_string(),
             _ if !self.settings.adblock => "The ad blocker is turned off".to_string(),
             None => "Preparing the ad blocker...".to_string(),
             Some(total) => format!("{total} ads and trackers blocked in this session"),
@@ -1029,6 +1059,10 @@ impl App {
 
     /// One host per line. Small and written only on a click.
     fn save_allowlist(&self, host: &str) {
+        // In a private window the exception lasts as long as the window.
+        if self.private {
+            return;
+        }
         let allowed =
             BLOCKER.with_borrow(|b| b.as_ref().is_some_and(|b| b.site_allowed(&format!("https://{host}/"))));
         let mut hosts = read_allowlist(&self.data_dir);
@@ -1165,11 +1199,18 @@ impl App {
     }
 
     fn save(&self, file: &str, text: String) {
+        if self.private && matches!(file, "history.txt" | "downloads.txt") {
+            return;
+        }
         let saved = std::fs::create_dir_all(&self.data_dir)
             .and_then(|()| std::fs::write(self.data_dir.join(file), text));
         if let Err(error) = saved {
             error_box(&format!("Could not save {file}: {error}"));
         }
+    }
+
+    fn theme(&self) -> Theme {
+        if self.private { Theme::Dark } else { self.settings.theme }
     }
 
     fn save_settings(&self) {
@@ -1428,7 +1469,7 @@ extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM, lpara
             with(App::engine_ready);
         }
         WM_SETTINGCHANGE | APPLY_THEME => {
-            if let Some(theme) = with(|app| app.settings.theme) {
+            if let Some(theme) = with(|app| app.theme()) {
                 theme::apply_theme(window, theme);
                 with(|app| app.invalidate());
             }
@@ -1477,6 +1518,14 @@ fn run_command(window: HWND, id: u16, control: HWND) {
             unsafe {
                 let _ = SetFocus(Some(control));
                 SendMessageW(control, message, Some(WPARAM(first)), Some(LPARAM(last)));
+            }
+        }
+        // Its own process, so that nothing held in memory here is shared with it.
+        NEW_PRIVATE => {
+            let started = std::env::current_exe()
+                .and_then(|exe| std::process::Command::new(exe).arg("--private").spawn());
+            if let Err(error) = started {
+                error_box(&format!("Could not open a private window: {error}"));
             }
         }
         QUIT => {
@@ -1533,6 +1582,7 @@ fn main_menu() -> Vec<menu::Entry> {
     use menu::{Entry::Line, item};
     vec![
         item(NEW_TAB, glyph::ADD, "New tab", "Ctrl+T"),
+        item(NEW_PRIVATE, glyph::PRIVATE, "New private window", "Ctrl+Shift+N"),
         Line,
         item(HISTORY, glyph::HISTORY, "History", "Ctrl+H"),
         item(DOWNLOADS, glyph::DOWNLOAD, "Downloads", "Ctrl+J"),
@@ -1634,6 +1684,7 @@ pub fn run() -> Result<()> {
     let data_dir = std::env::var_os("HABROW_DATA_DIR").map(PathBuf::from).unwrap_or_else(|| {
         PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_else(|| ".".into())).join("Habrow")
     });
+    let private = std::env::args().skip(1).any(|a| a == "--private");
     let (send, engines) = mpsc::channel();
 
     unsafe {
@@ -1673,9 +1724,11 @@ pub fn run() -> Result<()> {
             None,
         )?;
         let read = |file: &str| std::fs::read_to_string(data_dir.join(file)).unwrap_or_default();
+        // A private window neither shows nor adds to what was kept before.
+        let kept = |file: &str| if private { String::new() } else { read(file) };
         let saved = Settings::parse(&read("settings.txt"));
         ADBLOCK_ON.set(saved.adblock);
-        theme::apply_theme(window, saved.theme);
+        theme::apply_theme(window, if private { Theme::Dark } else { saved.theme });
         apply_fonts(window);
 
         let child = |class: PCWSTR, text: PCWSTR, style: u32, id: u16| {
@@ -1708,8 +1761,8 @@ pub fn run() -> Result<()> {
             scroll: 0,
             row_keys: Vec::new(),
             picked_file: 0,
-            files: actions::load_downloads(&read("downloads.txt")),
-            history: History::parse(&read("history.txt")),
+            files: actions::load_downloads(&kept("downloads.txt")),
+            history: History::parse(&kept("history.txt")),
             history_changed: false,
             zoom_chip: child(w!("BUTTON"), w!("Zoom"), button, ZOOM_RESET)?,
             suspend_after: Duration::from_secs(
@@ -1725,6 +1778,7 @@ pub fn run() -> Result<()> {
             active: 0,
             next_id: 0,
             data_dir: data_dir.clone(),
+            private,
             engines,
             shown_address: String::new(),
         };
@@ -1748,7 +1802,10 @@ pub fn run() -> Result<()> {
 
         // The window is visible before WebView2 or the filter lists are loaded.
         let _ = ShowWindow(window, SW_SHOWDEFAULT);
-        let start = std::env::args().nth(1).and_then(|a| omnibox::resolve(&a, saved.search.template()));
+        let start = std::env::args()
+            .skip(1)
+            .find(|a| !a.starts_with("--"))
+            .and_then(|a| omnibox::resolve(&a, saved.search.template()));
         with(|app| app.new_tab(start.unwrap_or_default(), None));
         SetTimer(Some(window), 1, 500, None);
 

@@ -26,6 +26,43 @@ pub struct Stats {
     pub allowed: u64,
 }
 
+/// Run in the page to list the class names and ids it uses, for the generic hiding rules.
+pub const COLLECT_NAMES: &str = "(()=>{const c=new Set(),i=new Set();\
+for(const e of document.querySelectorAll('[class],[id]')){\
+if(e.id)i.add(e.id);for(const n of e.classList)c.add(n);\
+if(c.size+i.size>20000)break}return{c:[...c],i:[...i]}})()";
+
+/// A report larger than this comes from no ordinary page and is ignored.
+const MAX_REPORT: usize = 1 << 20;
+
+/// What to hide on one page.
+pub struct Cosmetic {
+    /// Rules for this site, ready for [`apply_script`]. May be empty.
+    pub css: String,
+    exceptions: HashSet<String>,
+    generic: bool,
+}
+
+/// One rule each, so a selector the browser rejects does not take the others with it.
+/// Braces would let a list add styles of its own, so such selectors are dropped.
+fn hide(selectors: impl IntoIterator<Item = String>) -> String {
+    selectors
+        .into_iter()
+        .filter(|s| !s.contains(['{', '}', '<']))
+        .map(|s| s + "{display:none!important}\n")
+        .collect()
+}
+
+/// Script that adds the rules to the page. A constructed style sheet, unlike a
+/// `<style>` element, is not stopped by the page's content security policy.
+pub fn apply_script(css: &str) -> String {
+    let css = serde_json::Value::from(css);
+    format!(
+        "(()=>{{const s=new CSSStyleSheet();s.replaceSync({css});\
+         document.adoptedStyleSheets=[...document.adoptedStyleSheets,s]}})()"
+    )
+}
+
 pub struct Blocker {
     engine: Engine,
     allowed_sites: HashSet<String>,
@@ -93,6 +130,36 @@ impl Blocker {
             self.stats.allowed += 1;
         }
         block
+    }
+
+    /// Element hiding for a page. `None` if nothing may be changed there.
+    pub fn cosmetic(&self, page_url: &str) -> Option<Cosmetic> {
+        let web = page_url.starts_with("https://") || page_url.starts_with("http://");
+        if !web || self.site_allowed(page_url) {
+            return None;
+        }
+        let found = self.engine.url_cosmetic_resources(page_url);
+        // Scriptlets and procedural filters are not run.
+        Some(Cosmetic {
+            css: hide(found.hide_selectors),
+            exceptions: found.exceptions,
+            generic: !found.generichide,
+        })
+    }
+
+    /// Generic rules matching the names [`COLLECT_NAMES`] returned. The page
+    /// controls that text, so anything unexpected gives no rules.
+    pub fn generic_css(&self, cosmetic: &Cosmetic, report: &str) -> String {
+        if !cosmetic.generic || report.len() > MAX_REPORT {
+            return String::new();
+        }
+        let Ok(report) = serde_json::from_str::<serde_json::Value>(report) else {
+            return String::new();
+        };
+        let names = |key: &str| {
+            report[key].as_array().into_iter().flatten().filter_map(|v| v.as_str()).collect::<Vec<_>>()
+        };
+        hide(self.engine.hidden_class_id_selectors(names("c"), names("i"), &cosmetic.exceptions))
     }
 
     pub fn site_allowed(&self, top_url: &str) -> bool {

@@ -184,6 +184,9 @@ impl App {
     }
 
     pub(super) fn record_visit(&mut self, tab: u64) {
+        if self.private {
+            return;
+        }
         let Some(tab) = self.tabs.iter().find(|t| t.id == tab) else { return };
         let url = tab.page.borrow().url.clone();
         if self.history.record(&url, &tab.title, now()) {

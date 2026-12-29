@@ -22,6 +22,7 @@ pub mod glyph {
     pub const GLOBE: &str = "\u{E774}";
     pub const INFO: &str = "\u{E946}";
     pub const FIT: &str = "\u{E9A6}";
+    pub const PRIVATE: &str = "\u{E727}";
     pub const UNDO: &str = "\u{E7A7}";
     pub const CUT: &str = "\u{E8C6}";
     pub const PASTE: &str = "\u{E77F}";
@@ -195,6 +196,8 @@ pub struct Scene {
     pub strip_height: i32,
     pub bar_height: i32,
     pub pill: RECT,
+    /// The "Private" badge; empty in a normal window.
+    pub private: RECT,
     pub loading: bool,
     /// Glyph and label at the start of the address bar.
     pub security: (&'static str, &'static str),
@@ -731,6 +734,11 @@ pub fn paint_window(client: RECT, screen: HDC) {
             round(dc, inset(area, ring), radius - ring, c.field, true);
         };
         boxed(s.pill, px(17), focus == s.address, c.field);
+        let private = s.private.right > s.private.left;
+        if private {
+            round(dc, s.private, px(12), c.tint, true);
+            text(dc, "Private", s.private, p.fonts.ui, c.accent, DT_CENTER);
+        }
         let (icon, label) = s.security;
         let icon_area = RECT { left: s.pill.left + px(8), right: s.pill.left + px(30), ..s.pill };
         text(dc, icon, icon_area, p.fonts.icon, c.muted, DT_CENTER);
@@ -750,7 +758,8 @@ pub fn paint_window(client: RECT, screen: HDC) {
         }
 
         if s.new_tab {
-            text(dc, "Habrow", s.title, p.fonts.title, c.text, DT_CENTER);
+            let name = if private { "Private window" } else { "Habrow" };
+            text(dc, name, s.title, p.fonts.title, c.text, DT_CENTER);
             boxed(s.search_pill, px(23), focus == s.search, c.hover);
             let icon_area = RECT {
                 left: s.search_pill.left + px(14),

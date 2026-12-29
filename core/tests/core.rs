@@ -1,4 +1,4 @@
-use browser_core::adblock::{Blocker, FilterList, Stats};
+use browser_core::adblock::{Blocker, FilterList, Stats, apply_script};
 use browser_core::omnibox::resolve;
 
 const RULES: &str = "||ads.example^\n||tracker.example^$third-party\n/banner.$image\n@@||ads.example/ok.js\n";
@@ -162,4 +162,42 @@ fn dns_preference_keeps_other_settings() {
     assert_eq!(dns_preference(Some(&set), None).unwrap(), r#"{"other":1}"#);
     assert_eq!(dns_preference(None, None), None);
     assert_eq!(dns_preference(Some("not json"), Some("https://d.example/q")), None);
+}
+
+#[test]
+fn hides_ad_elements() {
+    let rules = "##.ad-box\n###ad-slot\n##.kept\nnews.test#@#.kept\n127.0.0.1##.promo\n\
+                 ##.bad{color:red}\n@@||quiet.test^$generichide\n";
+    let mut b = Blocker::new(&[FilterList::Standard(rules)]);
+    let report = r#"{"c":["ad-box","kept","other","bad"],"i":["ad-slot"]}"#;
+
+    let news = b.cosmetic(PAGE).expect("web page");
+    let css = b.generic_css(&news, report);
+    assert!(css.contains(".ad-box{display:none!important}"), "{css}");
+    assert!(css.contains("#ad-slot{display:none!important}"), "{css}");
+    assert!(!css.contains(".kept"), "site exception: {css}");
+    assert!(!css.contains("color:red"), "{css}");
+
+    let local = b.cosmetic("http://127.0.0.1:8765/x.html").expect("web page");
+    assert!(local.css.contains(".promo{display:none!important}"), "{}", local.css);
+    assert!(!news.css.contains(".promo"));
+
+    let quiet = b.cosmetic("https://quiet.test/").expect("web page");
+    assert_eq!(b.generic_css(&quiet, report), "");
+
+    // The page writes the report.
+    for junk in ["", "null", "[1]", r#"{"c":"ad-box"}"#, r#"{"c":[1,{}]}"#] {
+        assert_eq!(b.generic_css(&news, junk), "", "{junk}");
+    }
+    assert_eq!(b.generic_css(&news, &" ".repeat(2 << 20)), "");
+
+    assert!(b.cosmetic("about:blank").is_none());
+    b.allow_site("news.test");
+    assert!(b.cosmetic(PAGE).is_none());
+}
+
+#[test]
+fn apply_script_quotes_the_rules() {
+    let script = apply_script("a[title=\"x\"]\n");
+    assert!(script.contains(r#"replaceSync("a[title=\"x\"]\n")"#), "{script}");
 }

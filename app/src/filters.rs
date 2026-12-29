@@ -60,8 +60,13 @@ fn is_fresh(path: &Path) -> bool {
     age.is_some_and(|age| age < MAX_AGE)
 }
 
+/// Unique to this process: a private window may be refreshing the same file.
+fn part_of(path: &Path) -> PathBuf {
+    path.with_extension(format!("part{}", std::process::id()))
+}
+
 fn download(url: &str, path: &Path) -> io::Result<()> {
-    let part = path.with_extension("part");
+    let part = part_of(path);
     unsafe {
         URLDownloadToFileW(None, &HSTRING::from(url), &HSTRING::from(part.as_os_str()), 0, None)?;
     }
@@ -72,7 +77,7 @@ fn download(url: &str, path: &Path) -> io::Result<()> {
 }
 
 fn replace(path: &Path, data: &[u8]) -> io::Result<()> {
-    let part = path.with_extension("part");
+    let part = part_of(path);
     fs::write(&part, data)?;
     fs::rename(part, path)
 }

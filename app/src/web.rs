@@ -2,7 +2,10 @@
 
 use std::{cell::RefCell, rc::Rc};
 
-use browser_core::browsing;
+use browser_core::{
+    adblock::{COLLECT_NAMES, apply_script},
+    browsing,
+};
 use webview2_com::{Microsoft::Web::WebView2::Win32::*, *};
 use windows::{
     Win32::{Foundation::HWND, System::Com::IStream},
@@ -33,7 +36,13 @@ pub fn create_environment(data_dir: &str) -> Result<()> {
     unsafe { CreateCoreWebView2EnvironmentWithOptions(None, &HSTRING::from(data_dir), None, &handler) }
 }
 
-pub fn create_controller(env: &ICoreWebView2Environment, parent: HWND, tab: u64) -> Result<()> {
+/// With `private`, the page's cookies and storage are kept in memory only.
+pub fn create_controller(
+    env: &ICoreWebView2Environment,
+    parent: HWND,
+    tab: u64,
+    private: bool,
+) -> Result<()> {
     let handler =
         CreateCoreWebView2ControllerCompletedHandler::create(Box::new(move |result, controller| {
             match (result, controller) {
@@ -42,7 +51,46 @@ pub fn create_controller(env: &ICoreWebView2Environment, parent: HWND, tab: u64)
             }
             Ok(())
         }));
-    unsafe { env.CreateCoreWebView2Controller(parent, &handler) }
+    unsafe {
+        if !private {
+            return env.CreateCoreWebView2Controller(parent, &handler);
+        }
+        // Errors are reported, never answered with a normal profile instead.
+        let env = env.cast::<ICoreWebView2Environment10>()?;
+        let options = env.CreateCoreWebView2ControllerOptions()?;
+        options.SetIsInPrivateModeEnabled(true)?;
+        env.CreateCoreWebView2ControllerWithOptions(parent, &options, &handler)
+    }
+}
+
+fn run_script(view: &ICoreWebView2, script: &str) {
+    let done = ExecuteScriptCompletedHandler::create(Box::new(|_, _| Ok(())));
+    let _ = unsafe { view.ExecuteScript(&HSTRING::from(script), &done) };
+}
+
+/// Hides what the filter lists say to hide on the current page. Rules for the
+/// site are added `first`; generic ones depend on the names the page uses, so
+/// this runs again when the page has finished loading.
+// leancraft-debt: elements added after loading only match rules already applied;
+// revisit when ads that scripts insert later are reported.
+fn hide_ads(view: &ICoreWebView2, first: bool) {
+    let url = text(|v| unsafe { view.Source(v) });
+    let Some(cosmetic) = ui::cosmetic(&url) else { return };
+    if first && !cosmetic.css.is_empty() {
+        run_script(view, &apply_script(&cosmetic.css));
+    }
+    let page = view.clone();
+    let done = ExecuteScriptCompletedHandler::create(Box::new(move |result, names| {
+        // The tab may have moved on while the page was answering.
+        if result.is_ok() && text(|v| unsafe { page.Source(v) }) == url {
+            let css = ui::generic_css(&cosmetic, &names);
+            if !css.is_empty() {
+                run_script(&page, &apply_script(&css));
+            }
+        }
+        Ok(())
+    }));
+    let _ = unsafe { view.ExecuteScript(&HSTRING::from(COLLECT_NAMES), &done) };
 }
 
 /// Reads a string that WebView2 allocates for the caller.
@@ -146,7 +194,10 @@ pub fn attach(
         )?;
 
         view.add_NavigationCompleted(
-            &NavigationCompletedEventHandler::create(Box::new(move |_, args| {
+            &NavigationCompletedEventHandler::create(Box::new(move |view, args| {
+                if let Some(view) = view {
+                    hide_ads(&view, false);
+                }
                 ui::set_loading(tab, false);
                 if args.is_some_and(|args| flag(|v| args.IsSuccess(v))) {
                     ui::visited(tab);
@@ -155,6 +206,18 @@ pub fn attach(
             })),
             &mut token,
         )?;
+
+        if let Ok(view) = view.cast::<ICoreWebView2_2>() {
+            view.add_DOMContentLoaded(
+                &DOMContentLoadedEventHandler::create(Box::new(|view, _| {
+                    if let Some(view) = view {
+                        hide_ads(&view, true);
+                    }
+                    Ok(())
+                })),
+                &mut token,
+            )?;
+        }
 
         let state = page.clone();
         view.add_SourceChanged(
