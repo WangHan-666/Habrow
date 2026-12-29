@@ -713,23 +713,23 @@ impl App {
         let menu_left = width - px(8) - size;
         place(self.menu, menu_left, y, size, size);
         place(self.downloads, menu_left - px(2) - size, y, size, size);
-        let pill = RECT {
-            left: x + px(6),
-            top: strip + px(6),
-            right: menu_left - size - px(10),
-            bottom: strip + px(40),
-        };
+        // The ad blocker button sits just after the address bar, which is centred and
+        // capped so that it does not stretch across a wide window.
+        let shield = px(68);
+        let (from, to) = (x + px(6), menu_left - size - px(10) - shield);
+        let wide = (to - from).clamp(0, px(640));
+        let left = ((width - wide) / 2).min(to - wide).max(from);
+        let pill = RECT { left, top: strip + px(6), right: left + wide, bottom: strip + px(40) };
 
         let blank = self.tabs.get(self.active).is_some_and(Tab::is_blank);
         let secure = self.security().1;
         let start = pill.left + if secure.is_empty() { px(38) } else { px(118) };
-        let shield = px(72);
         let zoomed = (self.zoom() - 1.0).abs() > 0.001;
         let chip = if zoomed { px(56) } else { 0 };
-        place(self.address, start, pill.top + px(7), pill.right - shield - chip - start - px(16), px(20));
-        place(self.zoom_chip, pill.right - shield - chip - px(14), pill.top + px(5), chip, px(24));
+        place(self.address, start, pill.top + px(7), pill.right - chip - start - px(16), px(20));
+        place(self.zoom_chip, pill.right - chip - px(10), pill.top + px(5), chip, px(24));
         let _ = unsafe { ShowWindow(self.zoom_chip, if zoomed { SW_SHOW } else { SW_HIDE }) };
-        place(self.shield, pill.right - shield - px(12), pill.top + px(3), shield, px(28));
+        place(self.shield, pill.right + px(4), pill.top + px(3), shield, px(28));
 
         let top = strip + bar;
         let search_width = (width - px(80)).min(px(584)).max(px(200));

@@ -674,7 +674,7 @@ pub fn draw_button(draw: &NMCUSTOMDRAW) -> bool {
                 }
             }
             Role::Shield => {
-                fill(dc, r, c.field);
+                fill(dc, r, c.bar);
                 if hot || down || focused {
                     round(dc, r, px(14), c.hover, true);
                 }
