@@ -684,10 +684,8 @@ pub fn draw_button(draw: &NMCUSTOMDRAW) -> bool {
                 text(dc, glyph::SHIELD, icon, p.fonts.icon, c.accent, center);
                 // The count sits on the icon's lower corner. Large numbers are cut short;
                 // the button's accessible name keeps the exact one.
-                let count = match look.text.parse::<u32>() {
-                    Ok(n) if n > 99 => "99+".to_string(),
-                    _ => look.text.clone(),
-                };
+                let many = look.text.parse::<u32>().is_ok_and(|n| n > 99);
+                let count = if many { "99+".to_string() } else { look.text.clone() };
                 let wide = px(8 + 5 * count.len() as i32).max(px(14));
                 let badge = RECT {
                     left: r.right - wide,
