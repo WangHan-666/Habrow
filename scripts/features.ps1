@@ -11,6 +11,7 @@ public static class U {
   [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
   [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
   [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int c);
+  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint id);
   [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
   [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
   [DllImport("user32.dll")] public static extern void mouse_event(uint f, int x, int y, int d, IntPtr e);
@@ -86,6 +87,26 @@ function Click($x, $y) {
 $address = [U]::FindWindowEx($window, [IntPtr]::Zero, 'Edit', [NullString]::Value)
 $search = [U]::FindWindowEx($window, $address, 'Edit', [NullString]::Value)
 $url = TextOf $address
+function Center($handle) {
+    $r = New-Object U+RECT
+    [U]::GetWindowRect($handle, [ref]$r) | Out-Null
+    @([int](($r.Left + $r.Right) / 2), [int](($r.Top + $r.Bottom) / 2))
+}
+function MiddleClick($handle) {
+    $at = Center $handle
+    [U]::SetCursorPos($at[0], $at[1]) | Out-Null
+    [U]::mouse_event(0x20, 0, 0, 0, [IntPtr]::Zero); [U]::mouse_event(0x40, 0, 0, 0, [IntPtr]::Zero)
+    Start-Sleep -Seconds 2
+}
+function TooltipShown {
+    $h = [IntPtr]::Zero
+    while (($h = [U]::FindWindowEx([IntPtr]::Zero, $h, 'tooltips_class32', [NullString]::Value)) -ne [IntPtr]::Zero) {
+        $id = [uint32]0
+        [U]::GetWindowThreadProcessId($h, [ref]$id) | Out-Null
+        if ($id -eq $script:p.Id -and [U]::IsWindowVisible($h)) { return $true }
+    }
+    $false
+}
 function EditMenu($label) {
     [U]::PostMessage($script:address, 0x7B, $script:address, [IntPtr](-1)) | Out-Null
     Start-Sleep -Seconds 2
@@ -106,6 +127,19 @@ Keys 'half typed'
 Click 500 400
 Check ((TextOf $address) -eq $url) "click on the page cancels typing ($(TextOf $address))"
 
+$at = Center $address
+Click $at[0] $at[1]
+Keys 'x'
+Check ((TextOf $address) -eq 'x') "first click selects the whole address ($(TextOf $address))"
+Keys '{ESC}'
+
+$at = Center (Named 'Reload')[0].Handle
+[U]::SetCursorPos($at[0] - 2, $at[1]) | Out-Null
+[U]::SetCursorPos($at[0], $at[1]) | Out-Null
+Start-Sleep -Seconds 2
+Check (TooltipShown) 'hovering a button shows a tooltip'
+Capture 'tooltip'
+
 Keys '^t'
 $r = New-Object U+RECT
 [U]::GetWindowRect($search, [ref]$r) | Out-Null
@@ -125,6 +159,11 @@ Capture 'tab-menu'
 Choose 'Duplicate'
 Start-Sleep -Seconds 4
 Check ((Named 'Test page').Count -eq 2) 'duplicate tab'
+MiddleClick (Named 'Test page')[1].Handle
+Check ((Named 'Test page').Count -eq 1) 'middle click closes a tab'
+RightClick (Named 'Test page')[0].Handle
+Choose 'Duplicate'
+Start-Sleep -Seconds 4
 $r = New-Object U+RECT
 [U]::GetWindowRect((Named 'Test page')[0].Handle, [ref]$r) | Out-Null
 [U]::SetCursorPos($r.Left + 60, $r.Top + 12) | Out-Null
@@ -134,6 +173,8 @@ Capture 'tab-hover'
 RightClick (Named 'Test page')[0].Handle
 Choose 'Pin tab'
 Check ((Named 'Close tab').Count -eq 1) 'pinned tab has no close button'
+MiddleClick (Named 'Test page')[0].Handle
+Check ((Named 'Test page').Count -eq 2) 'middle click leaves a pinned tab'
 RightClick (Named 'Test page')[0].Handle
 Choose 'Mute tab'
 RightClick (Named 'Test page')[0].Handle
@@ -187,6 +228,11 @@ Capture 'exe-after-restore'
 Keys '^h'
 Check ((Named 'Test page*20??-*').Count -ge 1) 'history lists the visited page'
 Capture 'history'
+$at = Center $search
+Click $at[0] $at[1]
+Keys 'zzzz'
+Check ((Named 'No matches').Count -eq 1) 'history search with no result says so'
+Capture 'history-empty'
 Press (Named 'Secure DNS')[0].Handle
 Capture 'dns'
 Press (Named 'Settings and more')[0].Handle

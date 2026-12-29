@@ -139,6 +139,9 @@ impl App {
                     };
                     rows.push((DOWNLOAD_ROW, format!("{}\t{}", d.name(), d.describe()), kind, i));
                 }
+                if self.files.is_empty() {
+                    rows.push(info("Files you download appear here"));
+                }
                 rows
             }
             HISTORY_SECTION => {
@@ -149,6 +152,11 @@ impl App {
                     let title: String = title.chars().take(70).collect();
                     let text = format!("{}\t{}", title.replace('\t', " "), local_time(v.time));
                     rows.push((HISTORY_ROW, text, Row::Link, i));
+                }
+                // Only the "clear" row: say whether there is nothing, or nothing found.
+                if rows.len() == 1 {
+                    let none = self.history.visits.is_empty();
+                    rows.push(info(if none { "Pages you visit appear here" } else { "No matches" }));
                 }
                 rows
             }

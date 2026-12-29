@@ -3,6 +3,7 @@
 mod actions;
 mod menu;
 mod pages;
+mod tips;
 
 use std::{
     cell::{Cell, RefCell},
@@ -396,6 +397,13 @@ fn click_outside(window: HWND) {
     }
 }
 
+thread_local! {
+    /// The tab the middle button went down on.
+    static MIDDLE_PRESSED: Cell<isize> = const { Cell::new(0) };
+    /// Set by a click that is moving the focus into a text box.
+    static SELECT_ON_RELEASE: Cell<bool> = const { Cell::new(false) };
+}
+
 /// Tracks which tab the mouse is over, across its two buttons.
 unsafe extern "system" fn tab_proc(
     button: HWND,
@@ -416,7 +424,18 @@ unsafe extern "system" fn tab_proc(
             }
         }
     };
-    if message == WM_MOUSEMOVE {
+    if message == WM_MBUTTONDOWN {
+        MIDDLE_PRESSED.set(pair_keys[0]);
+    } else if message == WM_MBUTTONUP {
+        // Pressed and released on the same tab. A pinned one, with no close button, stays.
+        if MIDDLE_PRESSED.replace(0) == pair_keys[0]
+            && unsafe { IsWindowVisible(pair[1]) }.as_bool()
+            && let Ok(window) = unsafe { GetParent(button) }
+        {
+            let (id, from) = (WPARAM(CLOSE_THIS_TAB as usize), LPARAM(pair_keys[1]));
+            let _ = unsafe { PostMessageW(Some(window), WM_COMMAND, id, from) };
+        }
+    } else if message == WM_MOUSEMOVE {
         hover(pair_keys);
         let mut track = TRACKMOUSEEVENT {
             cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
@@ -436,6 +455,20 @@ unsafe extern "system" fn tab_proc(
     unsafe { DefSubclassProc(button, message, wparam, lparam) }
 }
 
+/// The shortcut named in a button's tooltip.
+fn key_hint(id: u16) -> &'static str {
+    match id {
+        BACK => "Alt+Left",
+        FORWARD => "Alt+Right",
+        RELOAD => "Ctrl+R",
+        NEW_TAB => "Ctrl+T",
+        SHIELD => "Ctrl+Shift+A",
+        DOWNLOADS => "Ctrl+J",
+        ZOOM_RESET => "Ctrl+0",
+        _ => "",
+    }
+}
+
 /// Our own menu for the text boxes, in place of the Windows one.
 unsafe extern "system" fn edit_proc(
     edit: HWND,
@@ -449,6 +482,22 @@ unsafe extern "system" fn edit_proc(
         && let Ok(window) = unsafe { GetParent(edit) }
     {
         let _ = unsafe { PostMessageW(Some(window), INPUT_LEFT, WPARAM(0), LPARAM(0)) };
+    }
+    // As in other browsers: the click that enters a box selects everything, unless
+    // it was dragged to pick out a part.
+    if message == WM_LBUTTONDOWN && unsafe { GetFocus() } != edit {
+        SELECT_ON_RELEASE.set(true);
+    } else if message == WM_LBUTTONUP && SELECT_ON_RELEASE.replace(false) {
+        let (mut start, mut end) = (0u32, 0u32);
+        unsafe {
+            let result = DefSubclassProc(edit, message, wparam, lparam);
+            let range = (WPARAM(&mut start as *mut u32 as usize), LPARAM(&mut end as *mut u32 as isize));
+            SendMessageW(edit, EM_GETSEL, Some(range.0), Some(range.1));
+            if start == end {
+                SendMessageW(edit, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
+            }
+            return result;
+        }
     }
     if message != WM_CONTEXTMENU {
         return unsafe { DefSubclassProc(edit, message, wparam, lparam) };
@@ -540,6 +589,8 @@ impl App {
             // The subclass id carries the partner, the reference data the title button.
             let _ = unsafe { SetWindowSubclass(this, Some(tab_proc), other.0 as usize, button.0 as usize) };
         }
+        tips::add(button);
+        tips::add(close);
         self.next_id += 1;
         let tab =
             Tab { id: self.next_id, title: "New tab".into(), popup, button, close, ..Default::default() };
@@ -561,6 +612,7 @@ impl App {
             let _ = unsafe { controller.Close() };
         }
         for button in [tab.button, tab.close] {
+            tips::remove(button);
             theme::set_icon(button, None);
             PAINT.with_borrow_mut(|p| p.looks.remove(&(button.0 as isize)));
             let _ = unsafe { DestroyWindow(button) };
@@ -1161,6 +1213,7 @@ impl App {
 
     fn build_tiles(&mut self) {
         for tile in self.tiles.drain(..) {
+            tips::remove(tile);
             PAINT.with_borrow_mut(|p| p.looks.remove(&(tile.0 as isize)));
             let _ = unsafe { DestroyWindow(tile) };
         }
@@ -1169,6 +1222,7 @@ impl App {
             let Ok(tile) = self.child(w!("BUTTON"), w!(""), style, OPEN_SHORTCUT) else { continue };
             let label = if shortcut.title.is_empty() { &shortcut.url } else { &shortcut.title };
             self.look(tile, Role::Tile, label, label);
+            tips::add(tile);
             self.tiles.push(tile);
         }
         self.layout();
@@ -1349,7 +1403,10 @@ extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM, lpara
         WM_NOTIFY => {
             // SAFETY: for WM_NOTIFY, lparam points to an NMHDR for the duration of the call.
             let header = unsafe { &*(lparam.0 as *const NMHDR) };
-            if header.code == NM_CUSTOMDRAW {
+            if header.code == TTN_GETDISPINFOW {
+                // SAFETY: TTN_GETDISPINFOW carries a writable NMTTDISPINFOW.
+                tips::describe(unsafe { &mut *(lparam.0 as *mut NMTTDISPINFOW) }, key_hint);
+            } else if header.code == NM_CUSTOMDRAW {
                 // SAFETY: NM_CUSTOMDRAW from a button carries an NMCUSTOMDRAW.
                 let draw = unsafe { &*(lparam.0 as *const NMCUSTOMDRAW) };
                 if draw.dwDrawStage == CDDS_PREPAINT && theme::draw_button(draw) {
@@ -1679,6 +1736,11 @@ pub fn run() -> Result<()> {
         let (address, search) = (app.address, app.search);
         for edit in [address, search] {
             let _ = SetWindowSubclass(edit, Some(edit_proc), 1, 0);
+        }
+        tips::create(window, instance);
+        let buttons = app.tools.iter().chain(&app.captions).chain(&app.tiles);
+        for button in buttons.chain([&app.new_tab, &app.shield, &app.downloads, &app.menu, &app.zoom_chip]) {
+            tips::add(*button);
         }
         APP.set(Some(app));
         // Re-runs WM_NCCALCSIZE now that the window exists.
