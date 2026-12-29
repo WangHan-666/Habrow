@@ -114,6 +114,7 @@ pub struct Fonts {
     pub small_icon: HFONT,
     pub title: HFONT,
     pub heading: HFONT,
+    pub badge: HFONT,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -347,11 +348,12 @@ pub fn set_dpi(dpi: i32) -> Fonts {
         small_icon: font(px(10), w!("Segoe MDL2 Assets")),
         title: font(px(56), w!("Segoe UI")),
         heading: font(px(20), w!("Segoe UI Semibold")),
+        badge: font(px(10), w!("Segoe UI Semibold")),
     };
     PAINT.with_borrow_mut(|p| {
         let old = std::mem::replace(&mut p.fonts, fonts);
         p.dpi = dpi;
-        for f in [old.ui, old.field, old.icon, old.small_icon, old.title, old.heading] {
+        for f in [old.ui, old.field, old.icon, old.small_icon, old.title, old.heading, old.badge] {
             let _ = unsafe { DeleteObject(f.into()) };
         }
     });
@@ -678,10 +680,24 @@ pub fn draw_button(draw: &NMCUSTOMDRAW) -> bool {
                 if hot || down || focused {
                     round(dc, r, px(14), c.hover, true);
                 }
-                let icon = RECT { right: r.left + px(28), ..r };
+                let icon = RECT { right: r.right - px(4), bottom: r.bottom - px(4), ..r };
                 text(dc, glyph::SHIELD, icon, p.fonts.icon, c.accent, center);
-                let count = RECT { left: icon.right, ..r };
-                text(dc, &look.text, count, p.fonts.ui, c.muted, DT_LEFT);
+                // The count sits on the icon's lower corner. Large numbers are cut short;
+                // the button's accessible name keeps the exact one.
+                let count = match look.text.parse::<u32>() {
+                    Ok(n) if n > 99 => "99+".to_string(),
+                    _ => look.text.clone(),
+                };
+                let wide = px(8 + 5 * count.len() as i32).max(px(14));
+                let badge = RECT {
+                    left: r.right - wide,
+                    top: r.bottom - px(15),
+                    right: r.right,
+                    bottom: r.bottom - px(2),
+                };
+                let paint = if count == "Off" { c.muted } else { c.accent };
+                round(dc, badge, px(6), paint, true);
+                text(dc, &count, badge, p.fonts.badge, c.page, center);
             }
         }
         true

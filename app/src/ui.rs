@@ -715,7 +715,7 @@ impl App {
         place(self.downloads, menu_left - px(2) - size, y, size, size);
         // The ad blocker button sits just after the address bar, which is centred and
         // capped so that it does not stretch across a wide window.
-        let shield = px(68);
+        let shield = px(36);
         let (from, to) = (x + px(6), menu_left - size - px(10) - shield);
         let wide = (to - from).clamp(0, px(640));
         let left = ((width - wide) / 2).min(to - wide).max(from);
@@ -729,7 +729,7 @@ impl App {
         place(self.address, start, pill.top + px(7), pill.right - chip - start - px(16), px(20));
         place(self.zoom_chip, pill.right - chip - px(10), pill.top + px(5), chip, px(24));
         let _ = unsafe { ShowWindow(self.zoom_chip, if zoomed { SW_SHOW } else { SW_HIDE }) };
-        place(self.shield, pill.right + px(4), pill.top + px(3), shield, px(28));
+        place(self.shield, pill.right + px(4), pill.top + px(1), px(32), px(32));
 
         let top = strip + bar;
         let search_width = (width - px(80)).min(px(584)).max(px(200));
