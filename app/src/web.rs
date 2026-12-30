@@ -6,7 +6,7 @@ use std::{
 };
 
 use browser_core::{
-    adblock::{COLLECT_NAMES, apply_script},
+    adblock::{COLLECT_NAMES, apply_script, evaluated, evaluation},
     browsing,
 };
 use webview2_com::{Microsoft::Web::WebView2::Win32::*, *};
@@ -171,9 +171,17 @@ pub fn set_document_script(
     }
 }
 
-fn run_script(view: &ICoreWebView2, script: &str) {
-    let done = ExecuteScriptCompletedHandler::create(Box::new(|_, _| Ok(())));
-    let _ = unsafe { view.ExecuteScript(&HSTRING::from(script), &done) };
+/// Runs `script` in the page and hands its value to `then`. Never use
+/// `ExecuteScript` for this; see `adblock::evaluation`.
+fn run_script(view: &ICoreWebView2, script: &str, then: impl FnOnce(String) + 'static) {
+    let done = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |result, answer| {
+        if result.is_ok() {
+            then(evaluated(&answer));
+        }
+        Ok(())
+    }));
+    let parameters = HSTRING::from(evaluation(script));
+    let _ = unsafe { view.CallDevToolsProtocolMethod(w!("Runtime.evaluate"), &parameters, &done) };
 }
 
 /// Hides what the filter lists say to hide on the current page. Rules for the
@@ -185,20 +193,18 @@ fn hide_ads(view: &ICoreWebView2, first: bool) {
     let url = text(|v| unsafe { view.Source(v) });
     let Some(cosmetic) = ui::cosmetic(&url) else { return };
     if first && !cosmetic.css.is_empty() {
-        run_script(view, &apply_script(&cosmetic.css));
+        run_script(view, &apply_script(&cosmetic.css), |_| ());
     }
     let page = view.clone();
-    let done = ExecuteScriptCompletedHandler::create(Box::new(move |result, names| {
+    run_script(view, COLLECT_NAMES, move |names| {
         // The tab may have moved on while the page was answering.
-        if result.is_ok() && text(|v| unsafe { page.Source(v) }) == url {
+        if text(|v| unsafe { page.Source(v) }) == url {
             let css = ui::generic_css(&cosmetic, &names);
             if !css.is_empty() {
-                run_script(&page, &apply_script(&css));
+                run_script(&page, &apply_script(&css), |_| ());
             }
         }
-        Ok(())
-    }));
-    let _ = unsafe { view.ExecuteScript(&HSTRING::from(COLLECT_NAMES), &done) };
+    });
 }
 
 /// Reads a string that WebView2 allocates for the caller.

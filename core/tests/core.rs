@@ -368,3 +368,14 @@ fn sessions_of_several_windows_merge() {
         [("https://b.example/", false), ("https://a.example/", true), ("https://c.example/", false)]
     );
 }
+
+#[test]
+fn scripts_run_without_counting_as_a_click() {
+    use browser_core::adblock::{evaluated, evaluation};
+    let params: serde_json::Value = serde_json::from_str(&evaluation("a(\"b\")\n")).unwrap();
+    assert_eq!(params["expression"], "a(\"b\")\n");
+    assert_eq!(params["userGesture"], false);
+    assert_eq!(evaluated(r#"{"result":{"type":"object","value":{"c":["x"]}}}"#), r#"{"c":["x"]}"#);
+    assert_eq!(evaluated(r#"{"result":{"type":"undefined"}}"#), "");
+    assert_eq!(evaluated("junk"), "");
+}

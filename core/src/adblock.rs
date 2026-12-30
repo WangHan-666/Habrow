@@ -81,6 +81,20 @@ if(c.size+i.size>20000)break}return{c:[...c],i:[...i]}})()";
 /// A report larger than this comes from no ordinary page and is ignored.
 const MAX_REPORT: usize = 1 << 20;
 
+/// Parameters for DevTools' `Runtime.evaluate`, which runs `script` without
+/// counting as a click. WebView2's `ExecuteScript` does count as one, and a
+/// page could then open popups nobody asked for.
+pub fn evaluation(script: &str) -> String {
+    serde_json::json!({ "expression": script, "returnByValue": true, "userGesture": false }).to_string()
+}
+
+/// The value in the answer to [`evaluation`], as JSON; empty if there is none.
+pub fn evaluated(answer: &str) -> String {
+    let answer = serde_json::from_str::<serde_json::Value>(answer).unwrap_or_default();
+    let value = &answer["result"]["value"];
+    if value.is_null() { String::new() } else { value.to_string() }
+}
+
 /// What to hide on one page.
 pub struct Cosmetic {
     /// Rules for this site, ready for [`apply_script`]. May be empty.
