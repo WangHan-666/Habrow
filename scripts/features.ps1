@@ -480,7 +480,9 @@ Stop-Process -Id $p.Id
 Stop-Process -Id $server.Id
 
 # YouTube: the real uBlock lists and scriptlets, against a stand-in page served
-# as www.youtube.com. The browser arguments exist only for this test.
+# as www.youtube.com through the hosts file, with a certificate made for the
+# test. This changes the machine, so it only runs on a throwaway build machine.
+if ($env:GITHUB_ACTIONS -eq 'true') {
 $fake = Join-Path $env:RUNNER_TEMP 'youtube'
 New-Item -ItemType Directory -Force $fake | Out-Null
 Set-Content "$fake/watch.html" @'
@@ -519,7 +521,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         self.rfile.read(int(self.headers.get('Content-Length', 0)))
         self.answer()
-server = http.server.ThreadingHTTPServer(('127.0.0.1', 8443), Handler)
+server = http.server.ThreadingHTTPServer(('127.0.0.1', 443), Handler)
 context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
 context.load_cert_chain(folder / 'cert.pem', folder / 'key.pem')
 server.socket = context.wrap_socket(server.socket, server_side=True)
@@ -527,31 +529,43 @@ server.serve_forever()
 '@
 $openssl = (Get-Command openssl -ErrorAction SilentlyContinue).Source
 if (-not $openssl) { $openssl = 'C:/Program Files/Git/usr/bin/openssl.exe' }
+Set-Content "$fake/leaf.ext" "subjectAltName=DNS:www.youtube.com`nextendedKeyUsage=serverAuth`nbasicConstraints=CA:FALSE"
 $ErrorActionPreference = 'Continue'
-& $openssl req -x509 -newkey rsa:2048 -nodes -keyout "$fake/key.pem" -out "$fake/cert.pem" -days 1 -subj '/CN=www.youtube.com' 2>&1 | Out-Null
+& $openssl req -x509 -newkey rsa:2048 -nodes -keyout "$fake/ca.key" -out "$fake/ca.pem" -days 2 -subj '/CN=Habrow test' 2>&1 | Out-Null
+& $openssl req -newkey rsa:2048 -nodes -keyout "$fake/key.pem" -out "$fake/leaf.csr" -subj '/CN=www.youtube.com' 2>&1 | Out-Null
+& $openssl x509 -req -in "$fake/leaf.csr" -CA "$fake/ca.pem" -CAkey "$fake/ca.key" -CAcreateserial -out "$fake/cert.pem" -days 2 -extfile "$fake/leaf.ext" 2>&1 | Out-Null
 $ErrorActionPreference = 'Stop'
-$server = Start-Process python -ArgumentList "$fake/server.py", $fake -PassThru
-$env:HABROW_DATA_DIR = Join-Path $env:RUNNER_TEMP 'habrow-youtube'
-$env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = '--host-resolver-rules="MAP www.youtube.com 127.0.0.1:8443" --ignore-certificate-errors'
-Start-Browser 'about:blank'
-$engine = "$env:HABROW_DATA_DIR/filters/engine.bin"
-foreach ($i in 1..60) { if (Test-Path $engine) { break }; Start-Sleep -Seconds 1 }
-Check (Test-Path $engine) 'all filter lists download, uBlock included'
-Start-Sleep -Seconds 3
-$watch = 'https://www.youtube.com/watch?v=test'
-Go $watch
-Start-Sleep -Seconds 2
-Check ((Title $p) -eq 'init:clean fetch:clean xhr:clean video:kept - Habrow') "YouTube ad data is removed ($(Title $p))"
-Keys '^+a'
-Start-Sleep -Seconds 4
-Check ((Title $p) -eq 'init:ads fetch:ads xhr:ads video:kept - Habrow') "allowing the site leaves it alone ($(Title $p))"
-Keys '^+a'
-Start-Sleep -Seconds 4
-Check ((Title $p) -eq 'init:clean fetch:clean xhr:clean video:kept - Habrow') "and blocking again works ($(Title $p))"
-Stop-Process -Id $p.Id
-Stop-Process -Id $server.Id
-Remove-Item Env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS
+$hosts = "$env:SystemRoot/System32/drivers/etc/hosts"
+$before = Get-Content $hosts -Raw
+$trusted = Import-Certificate -FilePath "$fake/ca.pem" -CertStoreLocation Cert:/LocalMachine/Root
+try {
+    Add-Content $hosts "`n127.0.0.1 www.youtube.com"
+    ipconfig /flushdns | Out-Null
+    $server = Start-Process python -ArgumentList "$fake/server.py", $fake -PassThru
+    $env:HABROW_DATA_DIR = Join-Path $env:RUNNER_TEMP 'habrow-youtube'
+    Start-Browser 'about:blank'
+    $engine = "$env:HABROW_DATA_DIR/filters/engine.bin"
+    foreach ($i in 1..60) { if (Test-Path $engine) { break }; Start-Sleep -Seconds 1 }
+    Check (Test-Path $engine) 'all filter lists download, uBlock included'
+    Start-Sleep -Seconds 3
+    Go 'https://www.youtube.com/watch?v=test'
+    Start-Sleep -Seconds 2
+    Check ((Title $p) -eq 'init:clean fetch:clean xhr:clean video:kept - Habrow') "YouTube ad data is removed ($(Title $p))"
+    Keys '^+a'
+    Start-Sleep -Seconds 4
+    Check ((Title $p) -eq 'init:ads fetch:ads xhr:ads video:kept - Habrow') "allowing the site leaves it alone ($(Title $p))"
+    Keys '^+a'
+    Start-Sleep -Seconds 4
+    Check ((Title $p) -eq 'init:clean fetch:clean xhr:clean video:kept - Habrow') "and blocking again works ($(Title $p))"
+    Stop-Process -Id $p.Id
+    Stop-Process -Id $server.Id
+} finally {
+    Set-Content $hosts $before -NoNewline
+    Remove-Item "Cert:/LocalMachine/Root/$($trusted.Thumbprint)"
+    ipconfig /flushdns | Out-Null
+}
 Start-Sleep -Seconds 5
+}
 
 # The real site, to see that the scriptlets do not break it. Not a check: from a
 # build machine YouTube may ask for a sign-in, and shows no ads to compare.
