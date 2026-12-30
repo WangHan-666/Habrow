@@ -91,6 +91,8 @@ pub struct Settings {
     /// Pause background tabs to save CPU.
     pub suspend: bool,
     pub dns: Dns,
+    /// Open the last tabs again after the browser closes or crashes.
+    pub restore: bool,
 }
 
 impl Default for Settings {
@@ -101,6 +103,7 @@ impl Default for Settings {
             adblock: true,
             suspend: true,
             dns: Dns::default(),
+            restore: true,
         }
     }
 }
@@ -123,6 +126,7 @@ impl Settings {
                 }
                 "adblock" => settings.adblock = value != "off",
                 "suspend" => settings.suspend = value != "off",
+                "restore" => settings.restore = value != "off",
                 "dns" => {
                     if let Some(d) = Dns::ALL.into_iter().find(|d| d.name() == value) {
                         settings.dns = d;
@@ -137,12 +141,13 @@ impl Settings {
     pub fn serialize(&self) -> String {
         let switch = |on| if on { "on" } else { "off" };
         format!(
-            "search={}\ntheme={}\nadblock={}\nsuspend={}\ndns={}\n",
+            "search={}\ntheme={}\nadblock={}\nsuspend={}\ndns={}\nrestore={}\n",
             self.search.name(),
             self.theme.name(),
             switch(self.adblock),
             switch(self.suspend),
-            self.dns.name()
+            self.dns.name(),
+            switch(self.restore)
         )
     }
 }

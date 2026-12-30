@@ -156,6 +156,7 @@ fn settings_round_trip_and_damage() {
         adblock: false,
         suspend: false,
         dns: Dns::Quad9,
+        restore: false,
     };
     assert_eq!(Settings::parse(&s.serialize()), s);
     assert_eq!(Settings::parse("junk\nsearch=Nope\nadblock=???"), Settings::default());
@@ -332,4 +333,38 @@ fn another_window_hands_over_only_what_is_safe() {
     assert_eq!(unpack_tab(&pack_tab(false, &long), false), None);
     assert_eq!(unpack_tab(&[], false), None);
     assert_eq!(unpack_tab(&[b'N', 0xFF], false), None);
+}
+
+#[test]
+fn session_round_trip_and_damage() {
+    use browser_core::session::*;
+    let tab = |url: &str, title: &str, pinned, active| Saved {
+        url: url.into(),
+        title: title.into(),
+        pinned,
+        active,
+    };
+    let kept = [tab("https://a.example/", "A", true, false), tab("http://b.example/", "B", false, true)];
+    assert_eq!(parse(&serialize(&kept)), kept);
+    // The new tab page and anything that is not a web page is left out.
+    let other = [tab("", "New tab", false, true), tab("file:///c:/x.exe", "x", false, false)];
+    assert_eq!(serialize(&other), "");
+    assert_eq!(parse("junk\n--\tjavascript:alert(1)\tx\n--\thttps://a.example/\n"), []);
+    let odd = serialize(&[tab("https://a.example/", "a\tb\nc", false, false)]);
+    assert_eq!(parse(&odd), [tab("https://a.example/", "a b c", false, false)]);
+    assert_eq!(parse(&"--\thttps://a.example/\tA\n".repeat(MAX_TABS + 5)).len(), MAX_TABS);
+}
+
+#[test]
+fn sessions_of_several_windows_merge() {
+    use browser_core::session::*;
+    let tab = |url: &str, pinned, active| Saved { url: url.into(), title: String::new(), pinned, active };
+    let first = vec![tab("https://a.example/", false, true)];
+    let second = vec![tab("https://b.example/", true, false), tab("https://c.example/", false, true)];
+    let merged = merge([first, second]);
+    let urls: Vec<_> = merged.iter().map(|t| (t.url.as_str(), t.active)).collect();
+    assert_eq!(
+        urls,
+        [("https://b.example/", false), ("https://a.example/", true), ("https://c.example/", false)]
+    );
 }

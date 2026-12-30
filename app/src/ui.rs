@@ -4,10 +4,13 @@ mod actions;
 mod drag;
 mod menu;
 mod pages;
+mod session;
 mod store;
 mod suggest;
 mod tips;
 
+use browser_core::session::Saved;
+use session::Session;
 use std::{
     cell::{Cell, RefCell},
     path::PathBuf,
@@ -69,6 +72,7 @@ const SEARCH_WITH: u16 = 130;
 const THEME: u16 = 140;
 const SETTINGS: u16 = 121;
 const TOGGLE_SUSPEND: u16 = 122;
+const TOGGLE_RESTORE: u16 = 124;
 const OPEN_FOLDER: u16 = 123;
 // One id per settings section, in the order of `SECTIONS`.
 const SECTION: u16 = 150;
@@ -85,6 +89,9 @@ const CLEAR_SITE_DATA: u16 = 207;
 const TAB_DETACH: u16 = 208;
 const TAB_LEFT: u16 = 209;
 const TAB_RIGHT: u16 = 210;
+const REOPEN_TAB: u16 = 211;
+/// How many closed tabs can be brought back.
+const CLOSED_KEPT: usize = 20;
 
 const TAB_RELOAD: u16 = 160;
 const TAB_DUPLICATE: u16 = 161;
@@ -122,7 +129,7 @@ const SITE_DATA_CLEARED: u32 = WM_APP + 6;
 const SUGGESTIONS: usize = 6;
 const RELAYOUT_TIMER: usize = 2;
 
-const KEYS: &str = "Ctrl+T\tNew tab\nCtrl+Shift+N\tNew private window\nCtrl+W\tClose tab\nCtrl+Tab\tNext tab\nCtrl+Shift+Tab\tPrevious tab\n\
+const KEYS: &str = "Ctrl+T\tNew tab\nCtrl+Shift+N\tNew private window\nCtrl+W\tClose tab\nCtrl+Shift+T\tReopen closed tab\nCtrl+Tab\tNext tab\nCtrl+Shift+Tab\tPrevious tab\n\
     Ctrl+L\tAddress bar\nCtrl+R\tReload\nAlt+Left\tBack\nAlt+Right\tForward\nCtrl+J\tDownloads\n\
     Ctrl+D\tAdd page to shortcuts\nCtrl+Shift+A\tAd blocker on/off for this site\n\
     Ctrl+H\tHistory\nCtrl+M\tMute tab\nCtrl+Shift+PageUp / PageDown\tMove tab\n\
@@ -177,6 +184,8 @@ struct Tab {
     hidden_since: Option<Instant>,
     suspended: bool,
     pinned: bool,
+    /// The tab whose page opened this one, to go back to when it closes.
+    opener: Option<u64>,
     muted: bool,
     audible: bool,
     /// Zero until the page is zoomed.
@@ -224,6 +233,10 @@ struct App {
     data_dir: PathBuf,
     /// A private window: nothing about where it goes is written to disk.
     private: bool,
+    /// Where this window's tabs are kept for next time; none for a private one.
+    session: Option<Session>,
+    /// Addresses of closed tabs, the latest last.
+    closed: Vec<String>,
     engines: mpsc::Receiver<Blocker>,
     /// Runs first in every new document; see `Blocker::document_script`.
     scriptlets: String,
@@ -270,6 +283,7 @@ pub fn shortcut(key: u16) -> bool {
         (true, true, false, VK_TAB) => PREVIOUS_TAB,
         (true, true, false, VK_A) => SHIELD,
         (true, true, false, VK_N) => NEW_PRIVATE,
+        (true, true, false, VK_T) => REOPEN_TAB,
         (true, false, false, VK_J) => DOWNLOADS,
         (true, false, false, VK_H) => HISTORY,
         (true, false, false, VK_M) => TAB_MUTE,
@@ -387,10 +401,18 @@ pub fn set_title(tab: u64, title: String) {
     });
 }
 
-pub fn open_popup(args: ICoreWebView2NewWindowRequestedEventArgs, deferral: ICoreWebView2Deferral) {
+pub fn open_popup(
+    opener: u64,
+    args: ICoreWebView2NewWindowRequestedEventArgs,
+    deferral: ICoreWebView2Deferral,
+) {
     let popup = Popup { args, deferral };
     with(|app| {
+        let before = app.tabs.len();
         app.new_tab(String::new(), Some(popup));
+        if app.tabs.len() > before {
+            app.tabs[app.active].opener = Some(opener);
+        }
     });
 }
 
@@ -614,6 +636,17 @@ impl App {
 
     /// An empty `url` opens the new tab page, which costs no WebView2 until it is used.
     fn new_tab(&mut self, url: String, popup: Option<Popup>) {
+        if let Some(index) = self.add_tab(url, popup) {
+            let blank = self.tabs[index].is_blank();
+            self.activate(index);
+            if blank {
+                self.focus_address();
+            }
+        }
+    }
+
+    /// Puts a tab at the end of the strip without showing it.
+    fn add_tab(&mut self, url: String, popup: Option<Popup>) -> Option<usize> {
         let style = WS_TABSTOP.0 | BS_PUSHBUTTON as u32;
         let buttons = (
             self.child(w!("BUTTON"), w!("New tab"), style, SELECT_TAB),
@@ -625,7 +658,7 @@ impl App {
                 if let Some(popup) = popup {
                     popup.finish(None);
                 }
-                return;
+                return None;
             }
         };
         for (this, other) in [(button, close), (close, button)] {
@@ -638,12 +671,71 @@ impl App {
         let tab =
             Tab { id: self.next_id, title: "New tab".into(), popup, button, close, ..Default::default() };
         tab.page.borrow_mut().url = url;
-        let blank = tab.is_blank();
         self.tabs.push(tab);
-        self.activate(self.tabs.len() - 1);
-        if blank {
-            self.focus_address();
+        Some(self.tabs.len() - 1)
+    }
+
+    /// Opens the tabs kept from last time, then `start` if an address was given.
+    fn open_first_tabs(&mut self, saved: Vec<Saved>, start: Option<String>) {
+        let mut front = 0;
+        for tab in saved {
+            let title = if tab.title.is_empty() { tab.url.clone() } else { tab.title };
+            if let Some(index) = self.add_tab(tab.url, None) {
+                (self.tabs[index].title, self.tabs[index].pinned) = (title, tab.pinned);
+                if tab.active {
+                    front = index;
+                }
+            }
         }
+        match start {
+            Some(url) => self.new_tab(url, None),
+            None if self.tabs.is_empty() => self.new_tab(String::new(), None),
+            None => self.activate(front),
+        }
+    }
+
+    /// Keeps the session file matching the tabs.
+    fn save_session(&mut self) {
+        let Some(session) = &mut self.session else { return };
+        if !self.settings.restore {
+            session.write(String::new());
+            return;
+        }
+        // The last tab has just been closed: keep it, as the window goes with it.
+        if self.tabs.is_empty() {
+            return;
+        }
+        let tabs: Vec<_> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .map(|(i, tab)| Saved {
+                url: tab.page.borrow().url.clone(),
+                title: tab.title.clone(),
+                pinned: tab.pinned,
+                active: i == self.active,
+            })
+            .collect();
+        session.write(browser_core::session::serialize(&tabs));
+    }
+
+    fn end_session(&mut self) {
+        self.save_session();
+        if let Some(session) = self.session.take() {
+            session.end();
+        }
+    }
+
+    /// Closes a tab the user asked to close, and remembers it.
+    fn discard_tab(&mut self, index: usize) {
+        let url = self.tabs[index].page.borrow().url.clone();
+        if browser_core::session::keeps(&url) {
+            if self.closed.len() == CLOSED_KEPT {
+                self.closed.remove(0);
+            }
+            self.closed.push(url);
+        }
+        self.close_tab(index);
     }
 
     fn close_tab(&mut self, index: usize) {
@@ -664,8 +756,11 @@ impl App {
             let _ = unsafe { PostMessageW(Some(self.window), WM_CLOSE, WPARAM(0), LPARAM(0)) };
             return;
         }
+        // A login popup, for one, returns to the page that opened it.
+        let opener = tab.opener.filter(|_| index == self.active);
+        let back = opener.and_then(|id| self.tabs.iter().position(|t| t.id == id));
         let next = if self.active > index { self.active - 1 } else { self.active };
-        self.activate(next.min(self.tabs.len() - 1));
+        self.activate(back.unwrap_or(next.min(self.tabs.len() - 1)));
     }
 
     fn activate(&mut self, index: usize) {
@@ -1138,11 +1233,16 @@ impl App {
             }
             CLOSE_THIS_TAB => {
                 if let Some(index) = self.tabs.iter().position(|t| t.close == control) {
-                    self.close_tab(index);
+                    self.discard_tab(index);
                 }
             }
             NEW_TAB => self.new_tab(String::new(), None),
-            CLOSE_TAB => self.close_tab(self.active),
+            CLOSE_TAB => self.discard_tab(self.active),
+            REOPEN_TAB => {
+                if let Some(url) = self.closed.pop() {
+                    self.new_tab(url, None);
+                }
+            }
             DOWNLOADS | SHOW_DOWNLOADS => self.open_settings(DOWNLOADS_SECTION),
             HISTORY => self.open_settings(HISTORY_SECTION),
             CLEAR_HISTORY => {
@@ -1169,7 +1269,7 @@ impl App {
                     TAB_PIN => self.toggle_pin(index),
                     TAB_MUTE => self.toggle_mute(index),
                     TAB_CLOSE_OTHERS => self.close_others(index),
-                    TAB_CLOSE => self.close_tab(index),
+                    TAB_CLOSE => self.discard_tab(index),
                     _ => {
                         if let Some(view) = &self.tabs[index].view {
                             let _ = unsafe { view.Reload() };
@@ -1190,6 +1290,12 @@ impl App {
             SHOW_KEYS => self.open_settings(SHORTCUTS_SECTION),
             id if (SECTION..SECTION + SECTIONS.len() as u16).contains(&id) => {
                 self.open_settings((id - SECTION) as usize);
+            }
+            TOGGLE_RESTORE => {
+                self.settings.restore = !self.settings.restore;
+                self.save_settings();
+                self.save_session();
+                self.sync_settings();
             }
             TOGGLE_SUSPEND => {
                 self.settings.suspend = !self.settings.suspend;
@@ -1553,6 +1659,7 @@ extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM, lpara
                 app.suspend_idle();
                 app.update_downloads();
                 app.flush_history();
+                app.save_session();
                 app.refresh_status();
             });
         }
@@ -1607,7 +1714,10 @@ extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM, lpara
             });
         }
         WM_DESTROY => {
-            with(App::flush_history);
+            with(|app| {
+                app.flush_history();
+                app.end_session();
+            });
             unsafe { PostQuitMessage(0) };
         }
         _ => return unsafe { DefWindowProcW(window, message, wparam, lparam) },
@@ -1791,6 +1901,9 @@ fn context_menu(window: HWND, control: HWND, lparam: LPARAM) {
             if detach {
                 entries.insert(4, item(TAB_DETACH, glyph::OPEN, "Move to new window", ""));
             }
+            if !app.closed.is_empty() {
+                entries.push(item(REOPEN_TAB, glyph::RELOAD, "Reopen closed tab", "Ctrl+Shift+T"));
+            }
             Some(entries)
         } else if app.tiles.contains(&control) {
             Some(vec![item(REMOVE_SHORTCUT, glyph::CLOSE, "Remove", "")])
@@ -1900,6 +2013,8 @@ pub fn run() -> Result<()> {
             .iter()
             .map(|(id, name, _)| child(w!("BUTTON"), *name, button, *id))
             .collect::<Result<Vec<_>>>()?;
+        let (session, restored) =
+            if private { (None, Vec::new()) } else { Session::start(&data_dir, saved.restore) };
         let mut app = App {
             window,
             instance,
@@ -1939,6 +2054,8 @@ pub fn run() -> Result<()> {
             next_id: 0,
             data_dir: data_dir.clone(),
             private,
+            session,
+            closed: Vec::new(),
             engines,
             scriptlets: String::new(),
             shown_address: String::new(),
@@ -1970,7 +2087,7 @@ pub fn run() -> Result<()> {
             .skip(1)
             .find(|a| !a.starts_with("--"))
             .and_then(|a| omnibox::resolve(&a, saved.search.template()));
-        with(|app| app.new_tab(start.unwrap_or_default(), None));
+        with(|app| app.open_first_tabs(restored, start));
         SetTimer(Some(window), 1, 500, None);
 
         let target = window.0 as isize;

@@ -158,7 +158,7 @@ impl App {
         self.activate(self.tabs.iter().position(|t| t.id == keep).unwrap_or(0));
         for index in (0..self.tabs.len()).rev() {
             if self.tabs[index].id != keep && !self.tabs[index].pinned {
-                self.close_tab(index);
+                self.discard_tab(index);
             }
         }
     }

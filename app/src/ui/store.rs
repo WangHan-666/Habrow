@@ -54,6 +54,13 @@ fn write_unlocked(path: &Path, text: &str) -> std::io::Result<()> {
     std::fs::rename(&part, path)
 }
 
+/// Runs `f` while no other window touches the shared files. Reading and writing
+/// them from `f` is allowed: the same thread may take the lock again.
+pub fn locked<R>(f: impl FnOnce() -> R) -> Option<R> {
+    let _lock = lock()?;
+    Some(f())
+}
+
 pub fn read(path: &Path) -> Option<String> {
     let _lock = lock()?;
     read_unlocked(path)

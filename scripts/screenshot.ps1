@@ -76,7 +76,7 @@ Capture 'downloads'
 Stop-Process -Id $p.Id
 Start-Sleep -Seconds 2
 
-Set-Content (Join-Path $env:HABROW_DATA_DIR 'settings.txt') "theme=Dark"
+Set-Content (Join-Path $env:HABROW_DATA_DIR 'settings.txt') "theme=Dark`nrestore=off"
 Start-Browser $null
 Click 'Maximize'
 Assert-Layout 'new tab page maximized'

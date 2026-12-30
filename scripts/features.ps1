@@ -52,7 +52,9 @@ function Capture($name) {
     $bmp.Save("screenshots/$name.png")
 }
 function Start-Browser($url) {
-    $script:p = Start-Process 'target/release/habrow.exe' -ArgumentList $url -PassThru
+    $start = @{ FilePath = 'target/release/habrow.exe'; PassThru = $true }
+    if ($url) { $start.ArgumentList = $url }
+    $script:p = Start-Process @start
     Start-Sleep -Seconds 10
     $script:p.Refresh()
     $script:window = $script:p.MainWindowHandle
@@ -92,6 +94,8 @@ Set-Content "$env:HABROW_DATA_DIR/filters/easyprivacy.txt" '[Adblock Plus 2.0]'
 foreach ($name in 'ublock', 'ublock-quick-fixes', 'ublock-unbreak') {
     Set-Content "$env:HABROW_DATA_DIR/filters/$name.txt" '! Title: uBlock test'
 }
+# Each run below starts from what it opens; reopening tabs has its own run.
+Set-Content "$env:HABROW_DATA_DIR/settings.txt" 'restore=off'
 Start-Browser 'http://127.0.0.1:8765/page.html'
 
 function TextOf($edit) {
@@ -476,6 +480,99 @@ Start-Sleep -Seconds 2
 Go 'http://127.0.0.1:8765/visit.html?after-yes'
 Check ((Title $p) -eq 'fresh visit - Habrow') "Yes removes the site data ($(Title $p))"
 Check ((Get-Content "$env:HABROW_DATA_DIR/history.txt" -Raw) -like '*before*') 'clearing keeps the history'
+Stop-Process -Id $p.Id
+Start-Sleep -Seconds 3
+
+# A login popup, then reopening tabs, with a data folder of their own.
+$from = "$env:HABROW_DATA_DIR/filters"
+$env:HABROW_DATA_DIR = Join-Path $env:RUNNER_TEMP 'habrow-restore'
+New-Item -ItemType Directory -Force $env:HABROW_DATA_DIR | Out-Null
+Copy-Item $from "$env:HABROW_DATA_DIR/filters" -Recurse
+# The sign-in page is on another origin, as with a real provider.
+Set-Content "$site/login.html" @'
+<title>login waiting</title>
+<button style="position:fixed;inset:0;width:100%;height:100%" onclick="window.open('http://localhost:8765/provider.html', 'login', 'width=500,height=600')">Log in</button>
+<script>
+addEventListener('message', e => { if (e.origin === 'http://localhost:8765') document.title = 'signed in as ' + e.data })
+setTimeout(() => window.open('/secret.html'), 500)
+</script>
+'@
+Set-Content "$site/provider.html" '<title>provider</title><script>setTimeout(() => { opener.postMessage("tester", "http://127.0.0.1:8765"); close() }, 6000)</script>'
+# Its title counts how often it was loaded.
+Set-Content "$site/lazy.html" '<script>const n = +(localStorage.getItem("n") || 0) + 1; localStorage.setItem("n", n); document.title = "load " + n</script>'
+function Close-Window {
+    [U]::PostMessage($script:window, 0x10, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
+    $script:p.WaitForExit(10000) | Out-Null
+    Start-Sleep -Seconds 3
+}
+function Tabs-Shown { (Buttons $script:window | Where-Object Visible).Text -join ' | ' }
+function Kept { (Get-ChildItem "$env:HABROW_DATA_DIR/sessions/*.txt" | ForEach-Object { Get-Content $_ -Raw }) -join '' }
+
+Start-Browser 'http://127.0.0.1:8765/login.html'
+Keys '^t'
+Go 'http://127.0.0.1:8765/lazy.html'
+Press (Named 'login waiting')[0].Handle
+Check ((Named 'Secret page').Count -eq 0) "a popup without a click is blocked ($(Tabs-Shown))"
+Click 500 400
+Check ((Named 'provider').Count -eq 1) "clicking opens the login popup as a tab ($(Tabs-Shown))"
+Capture 'login-popup'
+Start-Sleep -Seconds 8
+Check ((Title $p) -eq 'signed in as tester - Habrow' -and (Named 'provider').Count -eq 0) "the popup reports back, closes and returns to the opener ($(Title $p))"
+
+Close-Window
+Start-Browser $null
+Check ((Named 'load 1').Count -eq 1 -and (Title $p) -eq 'login waiting - Habrow') "tabs come back after closing ($(Tabs-Shown))"
+Check ((Named 'load 1').Count -eq 1) 'a background tab is not loaded until picked'
+Capture 'restored'
+Press (Named 'load 1')[0].Handle
+Start-Sleep -Seconds 3
+Check ((Title $p) -eq 'load 2 - Habrow') "picking it loads it ($(Title $p))"
+
+Stop-Process -Id $p.Id -Force
+Start-Sleep -Seconds 4
+Start-Browser $null
+Check ((Named 'load *').Count -eq 1 -and (Named 'login waiting').Count -eq 1 -and (Title $p) -like 'load *') "tabs come back after the process is killed ($(Tabs-Shown))"
+
+Keys '^w'
+Check ((Named 'load *').Count -eq 0) 'the tab is closed'
+Keys '^+t'
+Start-Sleep -Seconds 2
+Check ((Title $p) -like 'load *') "Ctrl+Shift+T reopens it ($(Title $p))"
+
+Keys '^+n'
+$private = Other-Window
+if ($private) {
+    In-Window $private.MainWindowHandle { Go 'http://127.0.0.1:8765/secret.html?only-private' }
+    Start-Sleep -Seconds 2
+    Check ((Kept) -like '*lazy.html*' -and (Kept) -notlike '*only-private*') 'private tabs are never saved'
+    [U]::PostMessage($private.MainWindowHandle, 0x10, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
+    $private.WaitForExit(10000) | Out-Null
+} else { Check $false 'private window opens for the restore test' }
+
+# A window closed while another stays open was not wanted.
+RightClick (Named 'load *')[0].Handle
+Choose 'Move to new window'
+$other = Other-Window
+if ($other) {
+    Close-Window
+    [U]::PostMessage($other.MainWindowHandle, 0x10, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
+    $other.WaitForExit(10000) | Out-Null
+    Start-Sleep -Seconds 3
+    Start-Browser 'http://127.0.0.1:8765/secret.html'
+    Check ((Named 'load *').Count -eq 1 -and (Named 'login waiting').Count -eq 0) "only the last window comes back ($(Tabs-Shown))"
+    Check ((Title $p) -eq 'Secret page - Habrow') "an address given at start opens beside the restored tabs ($(Title $p))"
+} else { Check $false 'second window opens for the restore test' }
+
+Go 'habrow://settings'
+Press (Named 'General')[0].Handle
+$switch = @(Named 'Reopen tabs from last time*')
+Check ($switch.Count -eq 1) 'settings has the switch'
+Capture 'general-settings'
+if ($switch) { Press $switch[0].Handle }
+Check ((Kept) -eq '') 'turning it off empties the saved tabs'
+Close-Window
+Start-Browser $null
+Check ((Title $p) -eq 'New tab - Habrow' -and (Named 'load *').Count -eq 0) "turned off, nothing is reopened ($(Tabs-Shown))"
 Stop-Process -Id $p.Id
 Stop-Process -Id $server.Id
 

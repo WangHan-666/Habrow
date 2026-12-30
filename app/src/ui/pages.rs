@@ -17,7 +17,7 @@ pub const SECTIONS: [&str; 9] = [
     "Ad blocker",
     "Appearance",
     "Search engine",
-    "Performance",
+    "General",
     "Downloads",
     "History",
     "Secure DNS",
@@ -128,6 +128,8 @@ impl App {
                 .map(|(e, id)| row(id, e.name().into(), Row::Choice(e == s.search)))
                 .collect(),
             3 => vec![
+                row(TOGGLE_RESTORE, "Reopen tabs from last time".into(), Row::Switch(s.restore)),
+                info("After closing or a crash. Private windows are never kept"),
                 row(TOGGLE_SUSPEND, "Pause tabs not used for 5 minutes".into(), Row::Switch(s.suspend)),
                 info("Tabs that are loading or playing sound stay active"),
             ],
