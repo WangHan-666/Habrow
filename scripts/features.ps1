@@ -490,6 +490,8 @@ Set-Content "$fake/watch.html" @'
 <script>var ytInitialPlayerResponse = {playerAds: [1], adPlacements: [1], adSlots: [1]}</script>
 <script>
 const word = (o, keys) => keys.some(k => o && o[k] !== undefined) ? 'ads' : 'clean'
+// What uBlock's rules for Edge promise: all three in the page's own data, and
+// the two that place ads in later responses.
 const all = ['playerAds', 'adPlacements', 'adSlots']
 setTimeout(async () => {
   const fetched = await (await fetch('/youtubei/v1/player?key=1')).json()
@@ -498,7 +500,7 @@ setTimeout(async () => {
   x.onload = () => {
     document.title = 'init:' + word(ytInitialPlayerResponse, all) +
       ' fetch:' + word(fetched, ['adPlacements', 'adSlots']) +
-      ' xhr:' + word(JSON.parse(x.responseText), all) + ' video:' + fetched.videoDetails.title
+      ' xhr:' + word(JSON.parse(x.responseText), ['adPlacements', 'adSlots']) + ' video:' + fetched.videoDetails.title
   }
   x.send('{}')
 }, 1500)
