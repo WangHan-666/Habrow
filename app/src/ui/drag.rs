@@ -7,10 +7,7 @@
 use std::cell::{Cell, RefCell};
 
 use browser_core::tabs::{MAX_MOVED_URL, can_move, drop_index, pack_tab, unpack_tab};
-use windows::{
-    Win32::{Graphics::Gdi::ScreenToClient, System::DataExchange::COPYDATASTRUCT},
-    core::w,
-};
+use windows::Win32::{Graphics::Gdi::ScreenToClient, System::DataExchange::COPYDATASTRUCT};
 
 use super::*;
 
@@ -133,7 +130,7 @@ fn habrow_strip_at(at: POINT) -> Option<HWND> {
         let root = root_at(probe);
         let mut class = [0u16; 32];
         let length = unsafe { GetClassNameW(root, &mut class) } as usize;
-        (class[..length] == *unsafe { w!("HabrowWindow").as_wide() }).then_some(root)
+        (String::from_utf16_lossy(&class[..length]) == "HabrowWindow").then_some(root)
     })?;
     let mut point = at;
     let mut area = RECT::default();
