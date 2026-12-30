@@ -12,11 +12,33 @@ use windows::{
     core::HSTRING,
 };
 
-const LISTS: [(&str, &str); 2] = [
-    ("easylist.txt", "https://easylist.to/easylist/easylist.txt"),
-    ("easyprivacy.txt", "https://easylist.to/easylist/easyprivacy.txt"),
+struct List {
+    file: &'static str,
+    url: &'static str,
+    /// Published by uBlock Origin, and so trusted with its stronger scriptlets.
+    ublock: bool,
+    max_age: Duration,
+}
+
+const fn list(file: &'static str, url: &'static str, ublock: bool, hours: u64) -> List {
+    List { file, url, ublock, max_age: Duration::from_secs(hours * 60 * 60) }
+}
+
+// leancraft-debt: lists are refreshed only at startup; revisit when a window left
+// open for days lets through ads that a restart removes.
+const LISTS: [List; 5] = [
+    list("easylist.txt", "https://easylist.to/easylist/easylist.txt", false, 96),
+    list("easyprivacy.txt", "https://easylist.to/easylist/easyprivacy.txt", false, 96),
+    list("ublock.txt", "https://ublockorigin.github.io/uAssetsCDN/filters/filters.min.txt", true, 24),
+    // Where changes on sites such as YouTube are answered first.
+    list(
+        "ublock-quick-fixes.txt",
+        "https://ublockorigin.github.io/uAssetsCDN/filters/quick-fixes.min.txt",
+        true,
+        12,
+    ),
+    list("ublock-unbreak.txt", "https://ublockorigin.github.io/uAssetsCDN/filters/unbreak.min.txt", true, 96),
 ];
-const MAX_AGE: Duration = Duration::from_secs(4 * 24 * 60 * 60);
 
 /// Calls `ready` with the cached engine first, then again if the lists were refreshed.
 pub fn load(dir: PathBuf, ready: impl Fn(Blocker)) {
@@ -32,21 +54,24 @@ pub fn load(dir: PathBuf, ready: impl Fn(Blocker)) {
         ready(blocker);
     }
 
-    let stale: Vec<_> = LISTS.iter().filter(|(name, _)| !is_fresh(&dir.join(name))).collect();
+    let stale: Vec<_> = LISTS.iter().filter(|l| !is_fresh(&dir.join(l.file), l.max_age)).collect();
     if has_engine && stale.is_empty() {
         return;
     }
     // A failed download keeps the previous file.
-    let updated = stale.iter().filter(|(name, url)| download(url, &dir.join(name)).is_ok()).count();
+    let updated = stale.iter().filter(|l| download(l.url, &dir.join(l.file)).is_ok()).count();
     if has_engine && updated == 0 {
         return;
     }
-    let texts: Vec<String> =
-        LISTS.iter().filter_map(|(name, _)| fs::read_to_string(dir.join(name)).ok()).collect();
+    let texts: Vec<(bool, String)> =
+        LISTS.iter().filter_map(|l| Some((l.ublock, fs::read_to_string(dir.join(l.file)).ok()?))).collect();
     if texts.is_empty() {
         return;
     }
-    let lists: Vec<_> = texts.iter().map(|t| FilterList::Standard(t)).collect();
+    let lists: Vec<_> = texts
+        .iter()
+        .map(|(ublock, text)| if *ublock { FilterList::Ublock(text) } else { FilterList::Standard(text) })
+        .collect();
     let blocker = Blocker::new(&lists);
     // Never cache a partial engine: it would look complete on the next start.
     if texts.len() == LISTS.len() {
@@ -55,9 +80,9 @@ pub fn load(dir: PathBuf, ready: impl Fn(Blocker)) {
     ready(blocker);
 }
 
-fn is_fresh(path: &Path) -> bool {
+fn is_fresh(path: &Path, max_age: Duration) -> bool {
     let age = fs::metadata(path).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
-    age.is_some_and(|age| age < MAX_AGE)
+    age.is_some_and(|age| age < max_age)
 }
 
 /// Unique to this process: a private window may be refreshing the same file.

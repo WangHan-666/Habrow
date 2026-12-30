@@ -89,6 +89,9 @@ $downloads = Join-Path $env:USERPROFILE 'Downloads'
 New-Item -ItemType Directory -Force "$env:HABROW_DATA_DIR/filters" | Out-Null
 Set-Content "$env:HABROW_DATA_DIR/filters/easylist.txt" "[Adblock Plus 2.0]`n##.habrow-test-ad`n127.0.0.1##.habrow-site-box"
 Set-Content "$env:HABROW_DATA_DIR/filters/easyprivacy.txt" '[Adblock Plus 2.0]'
+foreach ($name in 'ublock', 'ublock-quick-fixes', 'ublock-unbreak') {
+    Set-Content "$env:HABROW_DATA_DIR/filters/$name.txt" '! Title: uBlock test'
+}
 Start-Browser 'http://127.0.0.1:8765/page.html'
 
 function TextOf($edit) {
@@ -475,6 +478,93 @@ Check ((Title $p) -eq 'fresh visit - Habrow') "Yes removes the site data ($(Titl
 Check ((Get-Content "$env:HABROW_DATA_DIR/history.txt" -Raw) -like '*before*') 'clearing keeps the history'
 Stop-Process -Id $p.Id
 Stop-Process -Id $server.Id
+
+# YouTube: the real uBlock lists and scriptlets, against a stand-in page served
+# as www.youtube.com. The browser arguments exist only for this test.
+$fake = Join-Path $env:RUNNER_TEMP 'youtube'
+New-Item -ItemType Directory -Force $fake | Out-Null
+Set-Content "$fake/watch.html" @'
+<title>loading</title>
+<script>var ytInitialPlayerResponse = {playerAds: [1], adPlacements: [1], adSlots: [1]}</script>
+<script>
+const word = (o, keys) => keys.some(k => o && o[k] !== undefined) ? 'ads' : 'clean'
+const all = ['playerAds', 'adPlacements', 'adSlots']
+setTimeout(async () => {
+  const fetched = await (await fetch('/youtubei/v1/player?key=1')).json()
+  const x = new XMLHttpRequest()
+  x.open('POST', '/youtubei/v1/player?key=2')
+  x.onload = () => {
+    document.title = 'init:' + word(ytInitialPlayerResponse, all) +
+      ' fetch:' + word(fetched, ['adPlacements', 'adSlots']) +
+      ' xhr:' + word(JSON.parse(x.responseText), all) + ' video:' + fetched.videoDetails.title
+  }
+  x.send('{}')
+}, 1500)
+</script>
+'@
+Set-Content "$fake/server.py" @'
+import http.server, ssl, sys, pathlib
+folder = pathlib.Path(sys.argv[1])
+PLAYER = b'{"playerAds":[{"a":1}],"adPlacements":[{"adPlacementRenderer":{}}],"adSlots":[{"b":1}],"videoDetails":{"title":"kept"}}'
+class Handler(http.server.BaseHTTPRequestHandler):
+    def answer(self):
+        player = self.path.startswith('/youtubei/')
+        body = PLAYER if player else (folder / 'watch.html').read_bytes()
+        self.send_response(200)
+        self.send_header('Content-Type', 'application/json' if player else 'text/html')
+        self.send_header('Content-Length', str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def do_GET(self): self.answer()
+    def do_POST(self):
+        self.rfile.read(int(self.headers.get('Content-Length', 0)))
+        self.answer()
+server = http.server.ThreadingHTTPServer(('127.0.0.1', 8443), Handler)
+context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+context.load_cert_chain(folder / 'cert.pem', folder / 'key.pem')
+server.socket = context.wrap_socket(server.socket, server_side=True)
+server.serve_forever()
+'@
+$openssl = (Get-Command openssl -ErrorAction SilentlyContinue).Source
+if (-not $openssl) { $openssl = 'C:/Program Files/Git/usr/bin/openssl.exe' }
+$ErrorActionPreference = 'Continue'
+& $openssl req -x509 -newkey rsa:2048 -nodes -keyout "$fake/key.pem" -out "$fake/cert.pem" -days 1 -subj '/CN=www.youtube.com' 2>&1 | Out-Null
+$ErrorActionPreference = 'Stop'
+$server = Start-Process python -ArgumentList "$fake/server.py", $fake -PassThru
+$env:HABROW_DATA_DIR = Join-Path $env:RUNNER_TEMP 'habrow-youtube'
+$env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = '--host-resolver-rules="MAP www.youtube.com 127.0.0.1:8443" --ignore-certificate-errors'
+Start-Browser 'about:blank'
+$engine = "$env:HABROW_DATA_DIR/filters/engine.bin"
+foreach ($i in 1..60) { if (Test-Path $engine) { break }; Start-Sleep -Seconds 1 }
+Check (Test-Path $engine) 'all filter lists download, uBlock included'
+Start-Sleep -Seconds 3
+$watch = 'https://www.youtube.com/watch?v=test'
+Go $watch
+Start-Sleep -Seconds 2
+Check ((Title $p) -eq 'init:clean fetch:clean xhr:clean video:kept - Habrow') "YouTube ad data is removed ($(Title $p))"
+Keys '^+a'
+Start-Sleep -Seconds 4
+Check ((Title $p) -eq 'init:ads fetch:ads xhr:ads video:kept - Habrow') "allowing the site leaves it alone ($(Title $p))"
+Keys '^+a'
+Start-Sleep -Seconds 4
+Check ((Title $p) -eq 'init:clean fetch:clean xhr:clean video:kept - Habrow') "and blocking again works ($(Title $p))"
+Stop-Process -Id $p.Id
+Stop-Process -Id $server.Id
+Remove-Item Env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS
+Start-Sleep -Seconds 5
+
+# The real site, to see that the scriptlets do not break it. Not a check: from a
+# build machine YouTube may ask for a sign-in, and shows no ads to compare.
+$lists = "$env:HABROW_DATA_DIR/filters"
+$env:HABROW_DATA_DIR = Join-Path $env:RUNNER_TEMP 'habrow-youtube-real'
+New-Item -ItemType Directory -Force "$env:HABROW_DATA_DIR" | Out-Null
+Copy-Item $lists "$env:HABROW_DATA_DIR/filters" -Recurse
+Start-Browser 'https://www.youtube.com/watch?v=jNQXAC9IVRw'
+Start-Sleep -Seconds 15
+Write-Output "FEATURE note real YouTube window title: $(Title $p)"
+Capture 'youtube-real'
+Stop-Process -Id $p.Id
+Start-Sleep -Seconds 3
 
 # DNS: an unreachable secure server must break name lookups, a real one must not.
 foreach ($case in @(@('unreachable', 'https://127.0.0.1:1/dns-query'), @('cloudflare', 'https://cloudflare-dns.com/dns-query'))) {

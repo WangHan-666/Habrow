@@ -85,6 +85,66 @@ fn rejects_bad_downloads() {
     assert!(looks_like_filter_list(&format!("[Adblock Plus 2.0]\n{}", "||a.example^\n".repeat(1000))));
     assert!(!looks_like_filter_list("[Adblock Plus 2.0]\n"));
     assert!(!looks_like_filter_list(&"<html>error</html>".repeat(1000)));
+    assert!(looks_like_filter_list(&format!("! Title: uBlock filters\n{}", "||a.example^\n".repeat(1000))));
+}
+
+const YOUTUBE_RULES: &str = "www.youtube.com##+js(set, ytInitialPlayerResponse.adPlacements, undefined)
+www.youtube.com##+js(trusted-rpfr, '\"adSlots\"', '\"no_ads\"', player?)
+";
+
+#[test]
+fn scriptlets_run_on_youtube_only_and_trust_only_ublock() {
+    let ublock = Blocker::new(&[FilterList::Ublock(YOUTUBE_RULES)]);
+    let script = ublock.document_script();
+    assert!(script.contains("location.hostname==='www.youtube.com'"));
+    assert!(!script.contains("location.hostname==='m.youtube.com'"));
+    assert!(script.contains("function setConstant("), "scriptlet code is included");
+    assert!(script.contains("function trustedReplaceFetchResponse("));
+
+    // The same rules from any other list get no trusted scriptlet.
+    let other = Blocker::new(&[FilterList::Standard(YOUTUBE_RULES)]).document_script();
+    assert!(other.contains("function setConstant("));
+    assert!(!other.contains("function trustedReplaceFetchResponse("));
+
+    // Nothing for other sites, and nothing once YouTube is allowed.
+    let elsewhere = Blocker::new(&[FilterList::Ublock("news.test##+js(set, ads, false)\n")]);
+    assert_eq!(elsewhere.document_script(), "");
+    let mut allowed = Blocker::deserialize(&ublock.serialize()).unwrap();
+    assert!(allowed.document_script().contains("function trustedReplaceFetchResponse("), "after a restart");
+    allowed.allow_site("youtube.com");
+    assert_eq!(allowed.document_script(), "");
+}
+
+#[test]
+fn ublock_lists_skip_what_is_for_other_browsers() {
+    let list = "!#if env_firefox
+||firefox.example^
+!#else
+||other.example^
+!#endif
+!#if env_chromium && !env_mobile
+||chromium.example^
+!#if ext_ubol
+||lite.example^
+!#endif
+!#endif
+!#if ext_ubol || cap_html_filtering
+||neither.example^
+!#endif
+||always.example^
+";
+    let mut b = Blocker::new(&[FilterList::Ublock(list)]);
+    for (host, blocked) in [
+        ("firefox", false),
+        ("other", true),
+        ("chromium", true),
+        ("lite", false),
+        ("neither", false),
+        ("always", true),
+    ] {
+        let url = format!("https://{host}.example/a.js");
+        assert_eq!(b.should_block(&url, PAGE, PAGE, "script", "GET"), blocked, "{host}");
+    }
 }
 
 #[test]

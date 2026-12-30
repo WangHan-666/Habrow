@@ -1,6 +1,9 @@
 //! One WebView2 per tab: creation, events and request blocking.
 
-use std::{cell::RefCell, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
 
 use browser_core::{
     adblock::{COLLECT_NAMES, apply_script},
@@ -23,6 +26,10 @@ pub struct Page {
     /// Target of the latest top-level navigation.
     pub target: String,
     pub blocked: u32,
+    /// The script registered to run first in each document, and how many
+    /// times one has been asked for.
+    script_id: Option<String>,
+    script_version: u32,
 }
 
 pub fn create_environment(data_dir: &str) -> Result<()> {
@@ -116,6 +123,51 @@ fn clear_profile(controller: &ICoreWebView2Controller, done: impl Fn(bool) + 'st
             ),
             &handler,
         )
+    }
+}
+
+/// Makes `script` run before the page's own in every document this view loads
+/// from now on, instead of the one registered before. `then` runs once that is
+/// in place, or at once if it cannot be.
+pub fn set_document_script(
+    view: &ICoreWebView2,
+    page: &Rc<RefCell<Page>>,
+    script: &str,
+    then: impl FnOnce() + 'static,
+) {
+    let (old, version) = {
+        let mut page = page.borrow_mut();
+        page.script_version += 1;
+        (page.script_id.take(), page.script_version)
+    };
+    if let Some(old) = old {
+        let _ = unsafe { view.RemoveScriptToExecuteOnDocumentCreated(&HSTRING::from(old)) };
+    }
+    if script.is_empty() {
+        return then();
+    }
+    // Taken by whichever runs: the completion handler, or the failure below.
+    let then = Rc::new(Cell::new(Some(Box::new(then) as Box<dyn FnOnce()>)));
+    let (page, owner, later) = (page.clone(), view.clone(), then.clone());
+    let done = AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(move |result, id| {
+        if result.is_ok() {
+            if page.borrow().script_version == version {
+                page.borrow_mut().script_id = Some(id);
+            } else {
+                // A newer one was asked for meanwhile.
+                let _ = unsafe { owner.RemoveScriptToExecuteOnDocumentCreated(&HSTRING::from(id)) };
+            }
+        }
+        if let Some(then) = later.take() {
+            then();
+        }
+        Ok(())
+    }));
+    let asked = unsafe { view.AddScriptToExecuteOnDocumentCreated(&HSTRING::from(script), &done) };
+    if asked.is_err()
+        && let Some(then) = then.take()
+    {
+        then();
     }
 }
 

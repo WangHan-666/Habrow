@@ -2,6 +2,7 @@
 name = "habrow"
 version = "0.1.0"
 edition = "2024"
+license = "GPL-3.0-or-later"
 
 [target.'cfg(windows)'.dependencies]
 browser-core = { path = "../core" }

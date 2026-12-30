@@ -113,7 +113,8 @@ impl App {
         match self.section {
             0 => vec![
                 row(TOGGLE_ADBLOCK, "Block ads and trackers".into(), Row::Switch(s.adblock)),
-                info("Filter lists\tEasyList, EasyPrivacy"),
+                info("Filter lists\tEasyList, EasyPrivacy, uBlock Origin"),
+                info("YouTube ads\tuBlock Origin scriptlets"),
                 info("Turn off for one site\tCtrl+Shift+A"),
             ],
             1 => Theme::ALL

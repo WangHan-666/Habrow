@@ -4,6 +4,7 @@ use ::adblock::{
     Engine,
     lists::{FilterFormat, FilterSet, ParseOptions},
     request::Request,
+    resources::{PermissionMask, Resource},
 };
 use url::Url;
 
@@ -13,11 +14,56 @@ pub enum FilterList<'a> {
     Standard(&'a str),
     /// `0.0.0.0 host` lines.
     Hosts(&'a str),
+    /// One of uBlock Origin's own lists. Only these may use the scriptlets
+    /// that can rewrite what a page receives.
+    Ublock(&'a str),
+}
+
+/// uBlock Origin's scriptlets, see `core/resources/README.md`.
+const SCRIPTLETS: &str = include_str!("../resources/ubo-scriptlets.json");
+/// The permission the scriptlets that need a trusted list carry.
+const TRUSTED: u8 = 1;
+/// Where scriptlets run. Elsewhere only requests and elements are filtered.
+const SCRIPTLET_HOSTS: [&str; 4] =
+    ["www.youtube.com", "m.youtube.com", "music.youtube.com", "www.youtube-nocookie.com"];
+/// What uBlock's `!#if` conditions may find true here.
+const PLATFORM: [&str; 3] = ["env_chromium", "env_edge", "cap_user_stylesheet"];
+
+/// `a && !b || c`, over [`PLATFORM`].
+fn applies(condition: &str) -> bool {
+    condition.split("||").any(|all| {
+        all.split("&&").all(|term| {
+            let term = term.trim();
+            let (wanted, name) = term.strip_prefix('!').map_or((true, term), |name| (false, name.trim()));
+            PLATFORM.contains(&name) == wanted
+        })
+    })
+}
+
+/// Drops the parts of a uBlock list meant for other browsers.
+fn preprocess(list: &str) -> String {
+    let mut branches = Vec::new();
+    let mut kept = String::new();
+    for line in list.lines() {
+        if let Some(condition) = line.strip_prefix("!#if ") {
+            branches.push(applies(condition));
+        } else if line.starts_with("!#else") {
+            if let Some(active) = branches.last_mut() {
+                *active = !*active;
+            }
+        } else if line.starts_with("!#endif") {
+            branches.pop();
+        } else if branches.iter().all(|&active| active) {
+            kept.push_str(line);
+            kept.push('\n');
+        }
+    }
+    kept
 }
 
 /// Rejects error pages and truncated downloads before they replace a good list.
 pub fn looks_like_filter_list(text: &str) -> bool {
-    text.starts_with("[Adblock") && text.len() > 10_000
+    (text.starts_with("[Adblock") || text.starts_with("! Title: uBlock")) && text.len() > 10_000
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -74,12 +120,19 @@ impl Blocker {
     pub fn new(lists: &[FilterList]) -> Self {
         let mut set = FilterSet::new(false);
         for list in lists {
-            let (text, format) = match list {
-                FilterList::Standard(t) => (t, FilterFormat::Standard),
-                FilterList::Hosts(t) => (t, FilterFormat::Hosts),
+            let mut options = ParseOptions::default();
+            let text = match list {
+                FilterList::Standard(text) => text.to_string(),
+                FilterList::Hosts(text) => {
+                    options.format = FilterFormat::Hosts;
+                    text.to_string()
+                }
+                FilterList::Ublock(text) => {
+                    options.permissions = PermissionMask::from_bits(TRUSTED);
+                    preprocess(text)
+                }
             };
-            let options = ParseOptions { format, ..Default::default() };
-            set.add_filter_list(text.to_string(), options);
+            set.add_filter_list(text, options);
         }
         Self::with_engine(Engine::new_with_filter_set(set))
     }
@@ -92,7 +145,9 @@ impl Blocker {
         Some(Self::with_engine(engine))
     }
 
-    fn with_engine(engine: Engine) -> Self {
+    fn with_engine(mut engine: Engine) -> Self {
+        // Not part of the saved engine. A test checks that the file parses.
+        engine.use_resources(serde_json::from_str::<Vec<Resource>>(SCRIPTLETS).unwrap_or_default());
         Self { engine, allowed_sites: HashSet::new(), stats: Stats::default() }
     }
 
@@ -139,12 +194,31 @@ impl Blocker {
             return None;
         }
         let found = self.engine.url_cosmetic_resources(page_url);
-        // Scriptlets and procedural filters are not run.
+        // Procedural filters are not run; scriptlets come from `document_script`.
         Some(Cosmetic {
             css: hide(found.hide_selectors),
             exceptions: found.exceptions,
             generic: !found.generichide,
         })
+    }
+
+    /// JavaScript that must run before a page's own, or empty. It does
+    /// something only on [`SCRIPTLET_HOSTS`] that are not allowed.
+    pub fn document_script(&self) -> String {
+        let mut script = String::new();
+        for host in SCRIPTLET_HOSTS {
+            let url = format!("https://{host}/");
+            if self.site_allowed(&url) {
+                continue;
+            }
+            let injected = self.engine.url_cosmetic_resources(&url).injected_script;
+            if !injected.is_empty() {
+                script.push_str(&format!(
+                    "if(location.hostname==='{host}'){{\nconst scriptletGlobals={{}};\n{injected}}}\n"
+                ));
+            }
+        }
+        if script.is_empty() { script } else { format!("(()=>{{\n{script}}})()") }
     }
 
     /// Generic rules matching the names [`COLLECT_NAMES`] returned. The page

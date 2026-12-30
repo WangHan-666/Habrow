@@ -225,6 +225,8 @@ struct App {
     /// A private window: nothing about where it goes is written to disk.
     private: bool,
     engines: mpsc::Receiver<Blocker>,
+    /// Runs first in every new document; see `Blocker::document_script`.
+    scriptlets: String,
     shown_address: String,
 }
 
@@ -334,12 +336,15 @@ pub fn controller_ready(tab: u64, controller: ICoreWebView2Controller) {
                 if tab.muted {
                     web::set_muted(&view, true);
                 }
-                if let Some(popup) = tab.popup.take() {
-                    popup.finish(Some(&view));
-                } else {
-                    let url = tab.page.borrow().url.clone();
-                    let _ = unsafe { view.Navigate(&HSTRING::from(url)) };
-                }
+                // The page loads once the scriptlets are in place.
+                let (popup, loading) = (tab.popup.take(), view.clone());
+                let url = tab.page.borrow().url.clone();
+                web::set_document_script(&view, &tab.page, &app.scriptlets, move || match popup {
+                    Some(popup) => popup.finish(Some(&loading)),
+                    None => {
+                        let _ = unsafe { loading.Navigate(&HSTRING::from(url)) };
+                    }
+                });
                 tab.view = Some(view);
                 tab.controller = Some(controller);
                 app.layout();
@@ -1100,6 +1105,7 @@ impl App {
             true
         });
         if changed {
+            self.update_scriptlets();
             self.save_allowlist(&host);
             self.command(RELOAD, HWND::default());
         }
@@ -1205,6 +1211,7 @@ impl App {
             TOGGLE_ADBLOCK => {
                 self.settings.adblock = !self.settings.adblock;
                 self.save_settings();
+                self.update_scriptlets();
                 self.sync_settings();
                 self.refresh();
             }
@@ -1260,6 +1267,7 @@ impl App {
         {
             self.settings = saved;
             ADBLOCK_ON.set(saved.adblock);
+            self.update_scriptlets();
             self.sync_settings();
             self.refresh();
             let _ = unsafe { PostMessageW(Some(self.window), APPLY_THEME, WPARAM(0), LPARAM(0)) };
@@ -1345,7 +1353,22 @@ impl App {
                 *current = Some(blocker);
             });
         }
+        self.update_scriptlets();
         self.refresh_status();
+    }
+
+    /// Follows the rules and settings. Open pages get it when they next load.
+    fn update_scriptlets(&mut self) {
+        self.scriptlets = if self.settings.adblock {
+            BLOCKER.with_borrow(|b| b.as_ref().map(Blocker::document_script).unwrap_or_default())
+        } else {
+            String::new()
+        };
+        for tab in &self.tabs {
+            if let Some(view) = &tab.view {
+                web::set_document_script(view, &tab.page, &self.scriptlets, || ());
+            }
+        }
     }
 }
 
@@ -1917,6 +1940,7 @@ pub fn run() -> Result<()> {
             data_dir: data_dir.clone(),
             private,
             engines,
+            scriptlets: String::new(),
             shown_address: String::new(),
         };
         app.set_edit_fonts();
