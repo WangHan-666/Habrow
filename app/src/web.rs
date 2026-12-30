@@ -51,15 +51,71 @@ pub fn create_controller(
             }
             Ok(())
         }));
+    start_controller(env, parent, private, &handler)
+}
+
+fn start_controller(
+    env: &ICoreWebView2Environment,
+    parent: HWND,
+    private: bool,
+    handler: &ICoreWebView2CreateCoreWebView2ControllerCompletedHandler,
+) -> Result<()> {
     unsafe {
         if !private {
-            return env.CreateCoreWebView2Controller(parent, &handler);
+            return env.CreateCoreWebView2Controller(parent, handler);
         }
         // Errors are reported, never answered with a normal profile instead.
         let env = env.cast::<ICoreWebView2Environment10>()?;
         let options = env.CreateCoreWebView2ControllerOptions()?;
         options.SetIsInPrivateModeEnabled(true)?;
-        env.CreateCoreWebView2ControllerWithOptions(parent, &options, &handler)
+        env.CreateCoreWebView2ControllerWithOptions(parent, &options, handler)
+    }
+}
+
+/// Deletes cookies, site storage and the disk cache of the normal or the private
+/// profile. The profile is only reachable through a view, so one is made for
+/// this and closed afterwards. `done` is told whether it worked.
+pub fn clear_site_data(
+    env: &ICoreWebView2Environment,
+    parent: HWND,
+    private: bool,
+    done: impl Fn(bool) + Clone + 'static,
+) {
+    let report = done.clone();
+    let handler =
+        CreateCoreWebView2ControllerCompletedHandler::create(Box::new(move |result, controller| {
+            let (Ok(()), Some(controller)) = (result, controller) else {
+                report(false);
+                return Ok(());
+            };
+            if clear_profile(&controller, report.clone()).is_err() {
+                let _ = unsafe { controller.Close() };
+                report(false);
+            }
+            Ok(())
+        }));
+    if start_controller(env, parent, private, &handler).is_err() {
+        done(false);
+    }
+}
+
+fn clear_profile(controller: &ICoreWebView2Controller, done: impl Fn(bool) + 'static) -> Result<()> {
+    unsafe {
+        controller.SetIsVisible(false)?;
+        let view = controller.CoreWebView2()?.cast::<ICoreWebView2_13>()?;
+        let profile = view.Profile()?.cast::<ICoreWebView2Profile2>()?;
+        let owner = controller.clone();
+        let handler = ClearBrowsingDataCompletedHandler::create(Box::new(move |result| {
+            let _ = owner.Close();
+            done(result.is_ok());
+            Ok(())
+        }));
+        profile.ClearBrowsingData(
+            COREWEBVIEW2_BROWSING_DATA_KINDS(
+                COREWEBVIEW2_BROWSING_DATA_KINDS_ALL_SITE.0 | COREWEBVIEW2_BROWSING_DATA_KINDS_DISK_CACHE.0,
+            ),
+            &handler,
+        )
     }
 }
 

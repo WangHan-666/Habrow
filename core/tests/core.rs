@@ -201,3 +201,75 @@ fn apply_script_quotes_the_rules() {
     let script = apply_script("a[title=\"x\"]\n");
     assert!(script.contains(r#"replaceSync("a[title=\"x\"]\n")"#), "{script}");
 }
+
+#[test]
+fn suggests_pages_already_visited() {
+    use browser_core::{history::History, settings::Shortcut, suggest::suggest};
+    let mut h = History::default();
+    let visits = [
+        ("https://www.github.com/", "GitHub"),
+        ("https://news.test/git-tips", "Tips"),
+        ("https://docs.test/a", "Git handbook"),
+        ("https://gitlab.test/", "GitLab"),
+        ("https://gitlab.test/", "GitLab"),
+        ("https://other.test/", "Other"),
+        ("https://gitlab.test/", "GitLab"),
+    ];
+    for (time, (url, title)) in visits.iter().enumerate() {
+        h.record(url, title, time as u64);
+    }
+    let urls =
+        |typed: &str, limit| suggest(&h, &[], typed, limit).into_iter().map(|s| s.url).collect::<Vec<_>>();
+    // Address prefix first (most visited, ignoring "www."), then title word, then the rest.
+    assert_eq!(
+        urls("git", 6),
+        [
+            "https://gitlab.test/",
+            "https://www.github.com/",
+            "https://docs.test/a",
+            "https://news.test/git-tips"
+        ]
+    );
+    assert_eq!(urls("  GIT  ", 1), ["https://gitlab.test/"]);
+    assert_eq!(urls("https://www.github", 6), ["https://www.github.com/"]);
+    assert_eq!(urls("git handbook", 6), ["https://docs.test/a"]);
+    assert!(urls("", 6).is_empty() && urls("   ", 6).is_empty() && urls("zzz", 6).is_empty());
+
+    // Shortcuts are suggested even without a visit, such as in a private window.
+    let shortcuts = [Shortcut { url: "https://mail.test/".into(), title: "Mail".into() }];
+    let found = suggest(&History::default(), &shortcuts, "mai", 6);
+    assert_eq!(found.len(), 1);
+    assert_eq!((found[0].url.as_str(), found[0].title.as_str()), ("https://mail.test/", "Mail"));
+}
+
+#[test]
+fn dragged_tabs_land_between_the_others() {
+    use browser_core::tabs::drop_index;
+    let others = [100, 300, 500];
+    for (x, expected) in [(0, 0), (101, 1), (299, 1), (301, 2), (900, 3)] {
+        assert_eq!(drop_index(x, &others, 0, false), expected, "at {x}");
+    }
+    // Pinned tabs stay in front: neither kind crosses the boundary.
+    assert_eq!(drop_index(0, &others, 2, false), 2);
+    assert_eq!(drop_index(900, &others, 2, true), 2);
+    assert_eq!(drop_index(0, &others, 2, true), 0);
+    assert_eq!(drop_index(50, &[], 0, false), 0);
+}
+
+#[test]
+fn another_window_hands_over_only_what_is_safe() {
+    use browser_core::tabs::{MAX_MOVED_URL, pack_tab, unpack_tab};
+    let url = "https://example.com/?q=1";
+    assert_eq!(unpack_tab(&pack_tab(false, url), false), Some(url));
+    assert_eq!(unpack_tab(&pack_tab(true, ""), true), Some(""));
+    // Private and normal windows never exchange tabs.
+    assert_eq!(unpack_tab(&pack_tab(true, url), false), None);
+    assert_eq!(unpack_tab(&pack_tab(false, url), true), None);
+    for bad in ["file:///c:/secret", "javascript:alert(1)", "--private", "https://a.test/\n--x"] {
+        assert_eq!(unpack_tab(&pack_tab(false, bad), false), None, "{bad}");
+    }
+    let long = format!("https://a.test/{}", "a".repeat(MAX_MOVED_URL));
+    assert_eq!(unpack_tab(&pack_tab(false, &long), false), None);
+    assert_eq!(unpack_tab(&[], false), None);
+    assert_eq!(unpack_tab(&[b'N', 0xFF], false), None);
+}

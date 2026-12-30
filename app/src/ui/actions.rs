@@ -34,8 +34,12 @@ impl Download {
         self.path.rsplit(['\\', '/']).next().unwrap_or(&self.path).replace('\t', " ")
     }
 
-    fn unfinished(&self) -> bool {
+    pub(super) fn unfinished(&self) -> bool {
         matches!(self.state, State::Active | State::Paused)
+    }
+
+    fn line(&self) -> String {
+        format!("{}\t{}", self.path, self.url)
     }
 
     pub fn percent(&self) -> Option<u8> {
@@ -115,6 +119,15 @@ impl App {
         self.tabs.iter().position(|t| t.button == button)
     }
 
+    /// Moves the active tab one place, without crossing the pinned boundary.
+    pub(super) fn step_tab(&mut self, right: bool) {
+        let from = self.active;
+        let to = if right { from + 1 } else { from.wrapping_sub(1) };
+        if self.tabs.get(to).is_some_and(|t| t.pinned == self.tabs[from].pinned) {
+            self.move_tab(from, to);
+        }
+    }
+
     /// Pinned tabs stay in front; the active tab stays active.
     pub(super) fn move_tab(&mut self, from: usize, to: usize) {
         let active = self.tabs[self.active].id;
@@ -189,14 +202,53 @@ impl App {
         }
         let Some(tab) = self.tabs.iter().find(|t| t.id == tab) else { return };
         let url = tab.page.borrow().url.clone();
-        if self.history.record(&url, &tab.title, now()) {
-            self.history_changed = true;
+        let time = now();
+        if self.history.record(&url, &tab.title, time) {
+            self.history_pending.push((url, tab.title.clone(), Some(time)));
         }
     }
 
     pub(super) fn flush_history(&mut self) {
-        if std::mem::take(&mut self.history_changed) {
-            self.save("history.txt", self.history.serialize());
+        if !self.history_pending.is_empty() {
+            self.edit_history(|_| ());
+        }
+    }
+
+    /// Applies what is pending and `change` to the saved history, which other
+    /// windows also write, and shows the result.
+    pub(super) fn edit_history(&mut self, change: impl FnOnce(&mut History)) {
+        // A private window neither shows nor adds to what was kept before.
+        if self.private {
+            return;
+        }
+        let path = self.data_dir.join("history.txt");
+        let pending = &self.history_pending;
+        let mut merged = None;
+        let saved = store::update(&path, |text| {
+            let mut history = History::parse(&text);
+            for (url, title, time) in pending {
+                match time {
+                    Some(time) => history.record(url, title, *time),
+                    None => history.retitle(url, title),
+                };
+            }
+            change(&mut history);
+            let text = history.serialize();
+            merged = Some(history);
+            text
+        });
+        match (saved, merged) {
+            (Ok(()), Some(history)) => {
+                self.history_pending.clear();
+                let changed = history.visits != self.history.visits;
+                self.history = history;
+                if changed && self.on_page(pages::HISTORY_SECTION) {
+                    self.sync_settings();
+                }
+            }
+            // Kept pending, to be tried again.
+            (Err(error), _) => error_box(&format!("Could not save history.txt: {error}")),
+            _ => {}
         }
     }
 
@@ -216,15 +268,17 @@ impl App {
 
     /// Called twice a second. Costs nothing when nothing is downloading.
     pub(super) fn update_downloads(&mut self) {
-        let mut finished = false;
+        let mut finished = Vec::new();
         let mut changed = false;
         for download in self.files.iter_mut().filter(|d| d.unfinished()) {
             download.poll();
             changed = true;
-            finished |= download.state == State::Done;
+            if download.state == State::Done {
+                finished.push(download.line());
+            }
         }
-        if finished {
-            self.save_downloads();
+        if !finished.is_empty() {
+            self.save_downloads(&finished, None);
         }
         if changed {
             if self.on_page(pages::DOWNLOADS_SECTION) {
@@ -240,10 +294,19 @@ impl App {
         self.look(self.downloads, Role::Download(progress), glyph::DOWNLOAD, "Downloads");
     }
 
-    fn save_downloads(&self) {
-        let done = self.files.iter().filter(|d| d.state == State::Done);
-        let text = done.map(|d| format!("{}\t{}\n", d.path, d.url)).collect();
-        self.save("downloads.txt", text);
+    /// Adds and removes lines of the saved list, which other windows share.
+    fn save_downloads(&self, add: &[String], remove: Option<&str>) {
+        if self.private {
+            return;
+        }
+        let saved = store::update(&self.data_dir.join("downloads.txt"), |text| {
+            let mut lines: Vec<&str> = text.lines().filter(|l| Some(*l) != remove).collect();
+            lines.extend(add.iter().map(String::as_str));
+            lines.into_iter().map(|l| format!("{l}\n")).collect()
+        });
+        if let Err(error) = saved {
+            error_box(&format!("Could not save downloads.txt: {error}"));
+        }
     }
 
     /// The menu entries for one download.
@@ -294,8 +357,8 @@ impl App {
                 }
             }
             FILE_FORGET => {
-                self.files.remove(index);
-                self.save_downloads();
+                let line = self.files.remove(index).line();
+                self.save_downloads(&[], Some(&line));
                 self.sync_settings();
             }
             _ => {}

@@ -1,8 +1,11 @@
 //! Native window, toolbar and tab strip. Everything here runs on the UI thread.
 
 mod actions;
+mod drag;
 mod menu;
 mod pages;
+mod store;
+mod suggest;
 mod tips;
 
 use std::{
@@ -19,6 +22,7 @@ use browser_core::{
     history::History,
     omnibox,
     settings::{self, Dns, Search, Settings, Shortcut, Theme},
+    suggest::suggest,
 };
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
@@ -77,6 +81,10 @@ const EDIT_PASTE: u16 = 203;
 const EDIT_DELETE: u16 = 204;
 const EDIT_ALL: u16 = 205;
 const NEW_PRIVATE: u16 = 206;
+const CLEAR_SITE_DATA: u16 = 207;
+const TAB_DETACH: u16 = 208;
+const TAB_LEFT: u16 = 209;
+const TAB_RIGHT: u16 = 210;
 
 const TAB_RELOAD: u16 = 160;
 const TAB_DUPLICATE: u16 = 161;
@@ -108,12 +116,17 @@ const ENGINE_READY: u32 = WM_APP + 1;
 // Windows refuses to post WM_SETTINGCHANGE itself, so a theme change uses its own.
 const APPLY_THEME: u32 = WM_APP + 2;
 const INPUT_LEFT: u32 = WM_APP + 3;
+// WM_APP + 4 is `suggest::PICKED`.
+const RELOAD_SHARED: u32 = WM_APP + 5;
+const SITE_DATA_CLEARED: u32 = WM_APP + 6;
+const SUGGESTIONS: usize = 6;
 const RELAYOUT_TIMER: usize = 2;
 
 const KEYS: &str = "Ctrl+T\tNew tab\nCtrl+Shift+N\tNew private window\nCtrl+W\tClose tab\nCtrl+Tab\tNext tab\nCtrl+Shift+Tab\tPrevious tab\n\
     Ctrl+L\tAddress bar\nCtrl+R\tReload\nAlt+Left\tBack\nAlt+Right\tForward\nCtrl+J\tDownloads\n\
     Ctrl+D\tAdd page to shortcuts\nCtrl+Shift+A\tAd blocker on/off for this site\n\
-    Ctrl+H\tHistory\nCtrl+M\tMute tab\nCtrl+Plus / Minus / 0 or Ctrl+scroll\tZoom";
+    Ctrl+H\tHistory\nCtrl+M\tMute tab\nCtrl+Shift+PageUp / PageDown\tMove tab\n\
+    Ctrl+Shift+Delete\tClear cookies and cache\nCtrl+Plus / Minus / 0 or Ctrl+scroll\tZoom";
 
 // Sizes at 96 DPI.
 const STRIP: i32 = 42;
@@ -198,7 +211,8 @@ struct App {
     picked_file: usize,
     files: Vec<Download>,
     history: History,
-    history_changed: bool,
+    /// Visits and, without a time, new titles that are not on disk yet.
+    history_pending: Vec<(String, String, Option<u64>)>,
     zoom_chip: HWND,
     suspend_after: Duration,
     settings: Settings,
@@ -261,6 +275,9 @@ pub fn shortcut(key: u16) -> bool {
         (true, _, false, VK_OEM_MINUS | VK_SUBTRACT) => ZOOM_OUT,
         (true, false, false, VK_0 | VK_NUMPAD0) => ZOOM_RESET,
         (true, false, false, VK_D) => ADD_SHORTCUT,
+        (true, true, false, VK_PRIOR) => TAB_LEFT,
+        (true, true, false, VK_NEXT) => TAB_RIGHT,
+        (true, true, false, VK_DELETE) => CLEAR_SITE_DATA,
         (false, false, true, VK_LEFT) => BACK,
         (false, false, true, VK_RIGHT) => FORWARD,
         _ => return false,
@@ -357,7 +374,9 @@ pub fn set_title(tab: u64, title: String) {
         if let Some(t) = app.tabs.iter_mut().find(|t| t.id == tab) {
             t.title = title;
             let url = t.page.borrow().url.clone();
-            app.history_changed |= app.history.retitle(&url, &t.title);
+            if app.history.retitle(&url, &t.title) {
+                app.history_pending.push((url, t.title.clone(), None));
+            }
             app.refresh();
         }
     });
@@ -428,6 +447,9 @@ unsafe extern "system" fn tab_proc(
     other: usize,
     title: usize,
 ) -> LRESULT {
+    if title == button.0 as usize && drag::handle(button, message, wparam) {
+        return LRESULT(0);
+    }
     let other = HWND(other as *mut _);
     let pair = if title == button.0 as usize { [button, other] } else { [other, button] };
     let pair_keys = [pair[0].0 as isize, pair[1].0 as isize];
@@ -496,6 +518,7 @@ unsafe extern "system" fn edit_proc(
     if message == WM_KILLFOCUS
         && let Ok(window) = unsafe { GetParent(edit) }
     {
+        suggest::close();
         let _ = unsafe { PostMessageW(Some(window), INPUT_LEFT, WPARAM(0), LPARAM(0)) };
     }
     // As in other browsers: the click that enters a box selects everything, unless
@@ -642,6 +665,7 @@ impl App {
 
     fn activate(&mut self, index: usize) {
         self.close_download_popups();
+        suggest::close();
         self.active = index;
         for (i, tab) in self.tabs.iter().enumerate() {
             if let Some(controller) = &tab.controller {
@@ -673,6 +697,7 @@ impl App {
     }
 
     fn navigate(&mut self, url: String) {
+        suggest::close();
         let Some(tab) = self.tabs.get_mut(self.active) else { return };
         tab.settings = false;
         match &tab.view {
@@ -719,7 +744,28 @@ impl App {
         String::from_utf16_lossy(&buffer[..length])
     }
 
+    /// Offers visited pages under the address bar while it is typed in.
+    fn suggest_address(&self) {
+        // Only for typing: not when a page or the arrow keys set the text.
+        let typed_by_hand = unsafe { SendMessageW(self.address, EM_GETMODIFY, None, None) }.0 != 0;
+        if !typed_by_hand || unsafe { GetFocus() } != self.address {
+            return;
+        }
+        let typed = self.window_text(self.address);
+        let found = suggest(&self.history, &self.shortcuts, &typed, SUGGESTIONS);
+        let mut pill = PAINT.with_borrow(|p| p.scene.pill);
+        let (mut from, mut to) =
+            (POINT { x: pill.left, y: pill.top }, POINT { x: pill.right, y: pill.bottom });
+        unsafe {
+            let _ = ClientToScreen(self.window, &mut from);
+            let _ = ClientToScreen(self.window, &mut to);
+        }
+        pill = RECT { left: from.x, top: from.y, right: to.x, bottom: to.y };
+        suggest::show(self.window, pill, &typed, found);
+    }
+
     fn submit(&mut self, from: HWND) {
+        suggest::close();
         let input = self.window_text(from);
         if let Some(section) = pages::section_of(input.trim()) {
             self.open_settings(section);
@@ -930,6 +976,8 @@ impl App {
             if tab.settings { pages::url(self.section).to_string() } else { tab.page.borrow().url.clone() };
         // Only on change, so typing in the address bar is not overwritten.
         if url != self.shown_address {
+            // What was being typed is about to be replaced.
+            suggest::close();
             let shown = if url == "about:blank" { "" } else { &url };
             let _ = unsafe { SetWindowTextW(self.address, &HSTRING::from(shown)) };
             self.shown_address = url.clone();
@@ -1092,10 +1140,8 @@ impl App {
             DOWNLOADS | SHOW_DOWNLOADS => self.open_settings(DOWNLOADS_SECTION),
             HISTORY => self.open_settings(HISTORY_SECTION),
             CLEAR_HISTORY => {
-                self.history.visits.clear();
-                self.history_changed = true;
-                self.flush_history();
-                self.sync_settings();
+                self.history_pending.clear();
+                self.edit_history(|history| history.visits.clear());
             }
             HISTORY_ROW => {
                 if let Some(visit) = self.row_key(control).and_then(|i| self.history.visits.get(i)) {
@@ -1103,11 +1149,9 @@ impl App {
                 }
             }
             DELETE_VISIT => {
-                if let Some(index) = self.row_key(control).filter(|i| *i < self.history.visits.len()) {
-                    self.history.visits.remove(index);
-                    self.history_changed = true;
-                    self.flush_history();
-                    self.sync_settings();
+                if let Some(visit) = self.row_key(control).and_then(|i| self.history.visits.get(i)) {
+                    let (time, url) = (visit.time, visit.url.clone());
+                    self.edit_history(|h| h.visits.retain(|v| v.time != time || v.url != url));
                 }
             }
             FILE_OPEN..=FILE_FORGET => self.download_action(command, self.picked_file),
@@ -1177,6 +1221,7 @@ impl App {
                 let _ = unsafe { PostMessageW(Some(self.window), APPLY_THEME, WPARAM(0), LPARAM(0)) };
             }
             FOCUS_ADDRESS => self.focus_address(),
+            TAB_LEFT | TAB_RIGHT => self.step_tab(command == TAB_RIGHT),
             NEXT_TAB => self.activate((self.active + 1) % self.tabs.len()),
             PREVIOUS_TAB => self.activate((self.active + self.tabs.len() - 1) % self.tabs.len()),
             SHIELD => self.toggle_site(),
@@ -1198,15 +1243,34 @@ impl App {
         }
     }
 
+    /// History and downloads are changed with `store::update` instead, so that
+    /// windows add to them rather than overwrite each other.
     fn save(&self, file: &str, text: String) {
-        if self.private && matches!(file, "history.txt" | "downloads.txt") {
-            return;
-        }
-        let saved = std::fs::create_dir_all(&self.data_dir)
-            .and_then(|()| std::fs::write(self.data_dir.join(file), text));
-        if let Err(error) = saved {
+        if let Err(error) = store::write(&self.data_dir.join(file), &text) {
             error_box(&format!("Could not save {file}: {error}"));
         }
+    }
+
+    /// Takes in what other windows have saved since this one last looked.
+    fn reload_shared(&mut self) {
+        let read = |file: &str| store::read(&self.data_dir.join(file));
+        let (settings, shortcuts) = (read("settings.txt"), read("shortcuts.txt"));
+        if let Some(saved) = settings.map(|t| Settings::parse(&t))
+            && saved != self.settings
+        {
+            self.settings = saved;
+            ADBLOCK_ON.set(saved.adblock);
+            self.sync_settings();
+            self.refresh();
+            let _ = unsafe { PostMessageW(Some(self.window), APPLY_THEME, WPARAM(0), LPARAM(0)) };
+        }
+        if let Some(saved) = shortcuts.map(|t| settings::parse_shortcuts(&t))
+            && saved != self.shortcuts
+        {
+            self.shortcuts = saved;
+            self.build_tiles();
+        }
+        self.edit_history(|_| ());
     }
 
     fn theme(&self) -> Theme {
@@ -1376,6 +1440,7 @@ extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM, lpara
         }
         WM_SIZE => {
             menu::close();
+            suggest::close();
             let done = with(|app| {
                 app.close_download_popups();
                 let minimized = unsafe { IsIconic(window) }.as_bool();
@@ -1412,6 +1477,7 @@ extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM, lpara
         }
         WM_MOVE => {
             menu::close();
+            suggest::close();
             with(|app| {
                 app.close_download_popups();
                 for controller in app.tabs.iter().filter_map(|t| t.controller.as_ref()) {
@@ -1431,6 +1497,9 @@ extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM, lpara
                 let _ = unsafe { InvalidateRect(Some(window), None, false) };
             } else if code == EN_CHANGE {
                 with(|app| {
+                    if HWND(lparam.0 as *mut _) == app.address {
+                        app.suggest_address();
+                    }
                     if app.on_page(HISTORY_SECTION) && HWND(lparam.0 as *mut _) == app.search {
                         app.scroll = 0;
                         app.sync_settings();
@@ -1465,6 +1534,34 @@ extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM, lpara
             });
         }
         INPUT_LEFT => input_left(window),
+        // Posted, so that nothing else is in the middle of using the state.
+        WM_ACTIVATE if wparam.0 as u16 != WA_INACTIVE as u16 => {
+            let _ = unsafe { PostMessageW(Some(window), RELOAD_SHARED, WPARAM(0), LPARAM(0)) };
+            return unsafe { DefWindowProcW(window, message, wparam, lparam) };
+        }
+        WM_ACTIVATE => {
+            suggest::close();
+            return unsafe { DefWindowProcW(window, message, wparam, lparam) };
+        }
+        RELOAD_SHARED => {
+            with(App::reload_shared);
+        }
+        WM_COPYDATA => return LRESULT(isize::from(drag::receive(window, lparam))),
+        drag::ARRIVAL => drag::open_arrived(),
+        drag::DROPPED => drag::dropped(window, wparam, lparam),
+        suggest::PICKED => {
+            if let Some(url) = suggest::url(wparam.0) {
+                with(|app| app.navigate(url));
+            }
+        }
+        SITE_DATA_CLEARED => unsafe {
+            let (text, icon) = if wparam.0 != 0 {
+                (w!("Cookies and cache cleared."), MB_ICONINFORMATION)
+            } else {
+                (w!("Cookies and cache could not be cleared."), MB_ICONERROR)
+            };
+            MessageBoxW(Some(window), text, w!("Habrow"), MB_OK | icon);
+        },
         ENGINE_READY => {
             with(App::engine_ready);
         }
@@ -1531,6 +1628,13 @@ fn run_command(window: HWND, id: u16, control: HWND) {
         QUIT => {
             let _ = unsafe { PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0)) };
         }
+        CLEAR_SITE_DATA => confirm_clear(window),
+        // The keyboard alternative to dragging a tab out.
+        TAB_DETACH => {
+            let mut at = below(control);
+            at.x -= 200;
+            drag::detach(control, at);
+        }
         MENU => {
             if menu::just_closed(HWND::default()) {
                 return;
@@ -1571,6 +1675,32 @@ fn run_command(window: HWND, id: u16, control: HWND) {
     }
 }
 
+/// Signs the user out of most sites, so it asks first.
+fn confirm_clear(window: HWND) {
+    let answer = unsafe {
+        MessageBoxW(
+            Some(window),
+            w!("Delete all cookies, site data and cached files?\n\n\
+                You will be signed out of most sites. History, downloads and shortcuts stay."),
+            w!("Clear cookies and cache"),
+            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+        )
+    };
+    if answer != IDYES {
+        return;
+    }
+    let target = window.0 as isize;
+    let done = move |cleared: bool| {
+        let window = HWND(target as *mut _);
+        let _ =
+            unsafe { PostMessageW(Some(window), SITE_DATA_CLEARED, WPARAM(usize::from(cleared)), LPARAM(0)) };
+    };
+    match with(|app| app.environment.clone().map(|env| (env, app.private))).flatten() {
+        Some((env, private)) => web::clear_site_data(&env, window, private, done),
+        None => done(false),
+    }
+}
+
 /// The screen point under the right edge of a control.
 fn below(anchor: HWND) -> POINT {
     let mut area = RECT::default();
@@ -1593,6 +1723,7 @@ fn main_menu() -> Vec<menu::Entry> {
         item(ZOOM_RESET, glyph::FIT, "Actual size", "Ctrl+0"),
         Line,
         item(SHIELD, glyph::SHIELD, "Ad blocker on/off for this site", "Ctrl+Shift+A"),
+        item(CLEAR_SITE_DATA, glyph::DELETE, "Clear cookies and cache", ""),
         item(SETTINGS, glyph::SETTINGS, "Settings", ""),
         item(SHOW_KEYS, glyph::KEYBOARD, "Keyboard shortcuts", ""),
         Line,
@@ -1624,7 +1755,8 @@ fn context_menu(window: HWND, control: HWND, lparam: LPARAM) {
             let pin = if tab.pinned { "Unpin tab" } else { "Pin tab" };
             let mute = if tab.muted { "Unmute tab" } else { "Mute tab" };
             let speaker = if tab.muted { glyph::VOLUME } else { glyph::MUTE };
-            Some(vec![
+            let detach = app.tabs.len() > 1 && app.movable(index).is_some();
+            let mut entries = vec![
                 item(TAB_RELOAD, glyph::RELOAD, "Reload", "Ctrl+R"),
                 item(TAB_DUPLICATE, glyph::COPY, "Duplicate", ""),
                 item(TAB_PIN, glyph::PIN, pin, ""),
@@ -1632,7 +1764,11 @@ fn context_menu(window: HWND, control: HWND, lparam: LPARAM) {
                 Line,
                 item(TAB_CLOSE, glyph::CLOSE, "Close tab", "Ctrl+W"),
                 item(TAB_CLOSE_OTHERS, glyph::CLOSE, "Close other tabs", ""),
-            ])
+            ];
+            if detach {
+                entries.insert(4, item(TAB_DETACH, glyph::OPEN, "Move to new window", ""));
+            }
+            Some(entries)
         } else if app.tiles.contains(&control) {
             Some(vec![item(REMOVE_SHORTCUT, glyph::CLOSE, "Remove", "")])
         } else if app.page_controls.iter().any(|c| c.0 == control && c.1 == HISTORY_ROW) {
@@ -1697,6 +1833,7 @@ pub fn run() -> Result<()> {
         let _ = InitCommonControlsEx(&classes);
         theme::start();
         menu::register()?;
+        suggest::register()?;
 
         let instance: HINSTANCE = GetModuleHandleW(None)?.into();
         let class = WNDCLASSW {
@@ -1723,7 +1860,7 @@ pub fn run() -> Result<()> {
             Some(instance),
             None,
         )?;
-        let read = |file: &str| std::fs::read_to_string(data_dir.join(file)).unwrap_or_default();
+        let read = |file: &str| store::read(&data_dir.join(file)).unwrap_or_default();
         // A private window neither shows nor adds to what was kept before.
         let kept = |file: &str| if private { String::new() } else { read(file) };
         let saved = Settings::parse(&read("settings.txt"));
@@ -1763,7 +1900,7 @@ pub fn run() -> Result<()> {
             picked_file: 0,
             files: actions::load_downloads(&kept("downloads.txt")),
             history: History::parse(&kept("history.txt")),
-            history_changed: false,
+            history_pending: Vec::new(),
             zoom_chip: child(w!("BUTTON"), w!("Zoom"), button, ZOOM_RESET)?,
             suspend_after: Duration::from_secs(
                 std::env::var("HABROW_SUSPEND_SECS")
@@ -1800,8 +1937,11 @@ pub fn run() -> Result<()> {
         // Re-runs WM_NCCALCSIZE now that the window exists.
         SetWindowPos(window, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER)?;
 
+        // A tab dragged out of another window says where it was let go.
+        let placed =
+            std::env::args().skip(1).find_map(|a| drag::place(window, a.strip_prefix("--at=")?)).is_some();
         // The window is visible before WebView2 or the filter lists are loaded.
-        let _ = ShowWindow(window, SW_SHOWDEFAULT);
+        let _ = ShowWindow(window, if placed { SW_SHOWNORMAL } else { SW_SHOWDEFAULT });
         let start = std::env::args()
             .skip(1)
             .find(|a| !a.starts_with("--"))
@@ -1827,6 +1967,29 @@ pub fn run() -> Result<()> {
         while GetMessageW(&mut message, None, 0, 0).as_bool() {
             if message.message == WM_KEYDOWN || message.message == WM_SYSKEYDOWN {
                 let in_edit = message.hwnd == address || message.hwnd == search;
+                let key = message.wParam.0;
+                if message.hwnd == address && suggest::is_open() {
+                    let arrow = [VK_DOWN, VK_UP].iter().position(|k| k.0 as usize == key);
+                    if let Some(arrow) = arrow {
+                        if let Some(text) = suggest::step(arrow == 0) {
+                            let end = text.encode_utf16().count();
+                            let _ = SetWindowTextW(address, &HSTRING::from(text));
+                            SendMessageW(address, EM_SETSEL, Some(WPARAM(end)), Some(LPARAM(end as isize)));
+                        }
+                        continue;
+                    }
+                    // The first Escape only takes the list away.
+                    if key == VK_ESCAPE.0 as usize {
+                        if let Some(typed) = suggest::dismiss() {
+                            let _ = SetWindowTextW(address, &HSTRING::from(typed));
+                            SendMessageW(address, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
+                        }
+                        continue;
+                    }
+                }
+                if key == VK_ESCAPE.0 as usize && drag::cancel() {
+                    continue;
+                }
                 if in_edit && message.wParam.0 == VK_RETURN.0 as usize {
                     with(|app| app.submit(message.hwnd));
                     continue;

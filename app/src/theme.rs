@@ -135,6 +135,10 @@ pub enum Role {
         /// A line after a pinned tab, between it and an inactive neighbour.
         divider: bool,
     },
+    /// An address bar suggestion. The text is `title<TAB>url`.
+    Suggestion {
+        selected: bool,
+    },
     MenuItem {
         icon: &'static str,
         hint: &'static str,
@@ -653,6 +657,22 @@ pub fn draw_button(draw: &NMCUSTOMDRAW) -> bool {
                 let label = RECT { left: area.right + px(14), right: r.right - hint_room, ..r };
                 text(dc, &look.text, label, p.fonts.ui, c.text, DT_LEFT | DT_END_ELLIPSIS);
                 text(dc, hint, RECT { right: r.right - px(16), ..r }, p.fonts.ui, c.muted, DT_RIGHT);
+            }
+            Role::Suggestion { selected } => {
+                fill(dc, r, c.card);
+                if selected || hot || down {
+                    let shape = RECT { left: r.left + px(5), right: r.right - px(5), ..r };
+                    round(dc, shape, px(8), c.hover, true);
+                }
+                let area = RECT { left: r.left + px(14), right: r.left + px(34), ..r };
+                text(dc, glyph::GLOBE, area, p.fonts.icon, c.muted, center);
+                let (title, url) = look.text.split_once('\t').unwrap_or((&look.text, ""));
+                let (left, right) = (area.right + px(14), r.right - px(16));
+                let middle = (r.top + r.bottom) / 2;
+                let upper = RECT { left, right, top: r.top + px(4), bottom: middle + px(1) };
+                let lower = RECT { left, right, top: middle - px(1), bottom: r.bottom - px(4) };
+                text(dc, title, upper, p.fonts.ui, c.text, DT_LEFT | DT_END_ELLIPSIS);
+                text(dc, url, lower, p.fonts.ui, c.muted, DT_LEFT | DT_END_ELLIPSIS);
             }
             Role::Chip => {
                 fill(dc, r, c.field);

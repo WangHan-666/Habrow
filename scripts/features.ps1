@@ -16,6 +16,7 @@ public static class U {
   [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
   [DllImport("user32.dll")] public static extern void mouse_event(uint f, int x, int y, int d, IntPtr e);
   [DllImport("user32.dll")] public static extern void keybd_event(byte k, byte s, uint f, IntPtr e);
+  [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr a, int x, int y, int w, int h2, uint f);
 }'
 New-Item -ItemType Directory -Force screenshots | Out-Null
 $failures = @()
@@ -303,6 +304,175 @@ if ($private) {
         Close-Private $private
     }
 }
+Stop-Process -Id $p.Id
+Start-Sleep -Seconds 3
+
+# Suggestions, moving tabs between windows and clearing site data, in a new run.
+Start-Browser 'http://127.0.0.1:8765/page.html'
+$address = [U]::FindWindowEx($window, [IntPtr]::Zero, 'Edit', [NullString]::Value)
+function Popup { [U]::FindWindowEx([IntPtr]::Zero, [IntPtr]::Zero, 'HabrowSuggest', [NullString]::Value) }
+function Rows { $popup = Popup; if ($popup -ne [IntPtr]::Zero) { @(Buttons $popup) } else { @() } }
+function Type-Address($text) { Keys '^l'; Keys $text }
+
+Type-Address 'visit'
+$rows = @(Rows)
+Check ($rows.Count -ge 1 -and $rows[0].Text -like '*visit.html*') "typing offers visited pages ($($rows.Text -join ' | '))"
+Capture 'suggestions'
+Keys '{DOWN}'
+Check ((TextOf $address) -like 'http://127.0.0.1:8765/visit.html*') "Down fills in the suggestion ($(TextOf $address))"
+Keys '{ESC}'
+Check ((Popup) -eq [IntPtr]::Zero -and (TextOf $address) -eq 'visit') "Escape closes the list and keeps what was typed ($(TextOf $address))"
+Keys '{ESC}'
+Type-Address 'secret'
+Check (@(Rows).Count -eq 0) 'pages from a private window are not suggested'
+Keys '{ESC}'
+Type-Address 'cosmetic'
+Keys '{DOWN}{ENTER}'
+Start-Sleep -Seconds 4
+Check ((Title $p) -like 'hidden hidden shown*' -and (Popup) -eq [IntPtr]::Zero) "Enter opens the suggestion ($(Title $p))"
+Type-Address 'page.html'
+$rows = @(Rows)
+if ($rows) { $at = Center $rows[0].Handle; Click $at[0] $at[1]; Start-Sleep -Seconds 3 }
+Check ((Title $p) -eq 'Test page - Habrow' -and (Popup) -eq [IntPtr]::Zero) "a click opens the suggestion ($(Title $p))"
+Type-Address 'visit'
+Click 60 600
+Check ((Popup) -eq [IntPtr]::Zero) 'clicking the page closes the list'
+
+function Left($name) {
+    $r = New-Object U+RECT
+    [U]::GetWindowRect((Named $name)[0].Handle, [ref]$r) | Out-Null
+    $r.Left
+}
+function Move-Mouse($x, $y) { [U]::SetCursorPos($x, $y) | Out-Null; [U]::mouse_event(1, 0, 0, 0, [IntPtr]::Zero) }
+function Start-Drag($from, $to) {
+    Move-Mouse $from[0] $from[1]
+    [U]::mouse_event(2, 0, 0, 0, [IntPtr]::Zero)
+    Start-Sleep -Milliseconds 300
+    foreach ($i in 1..10) {
+        Move-Mouse ([int]($from[0] + ($to[0] - $from[0]) * $i / 10)) ([int]($from[1] + ($to[1] - $from[1]) * $i / 10))
+        Start-Sleep -Milliseconds 80
+    }
+}
+function Drag($from, $to) { Start-Drag $from $to; [U]::mouse_event(4, 0, 0, 0, [IntPtr]::Zero); Start-Sleep -Seconds 3 }
+function Others { @(Get-Process habrow -ErrorAction SilentlyContinue | Where-Object Id -ne $script:p.Id) }
+function In-Window($handle, [scriptblock]$what) {
+    $keep = $script:window
+    $script:window = $handle
+    try { & $what } finally { $script:window = $keep }
+}
+# Waits for another browser process and its window.
+function Other-Window {
+    Start-Sleep -Seconds 8
+    $other = Others | Select-Object -First 1
+    if ($other) { $other.Refresh() }
+    $other
+}
+
+Keys '^t'
+Go 'http://127.0.0.1:8765/secret.html'
+Check ((Left 'Test page') -lt (Left 'Secret page')) 'two tabs in order'
+$second = Center (Named 'Secret page')[0].Handle
+$first = Center (Named 'Test page')[0].Handle
+Drag $first @(($second[0] + 40), $second[1])
+Check ((Left 'Secret page') -lt (Left 'Test page')) 'dragging reorders tabs'
+Check ((Title $p) -eq 'Test page - Habrow') "the dragged tab is shown ($(Title $p))"
+$from = Center (Named 'Test page')[0].Handle
+$to = Center (Named 'Secret page')[0].Handle
+Start-Drag $from @(($to[0] - 40), $to[1])
+[U]::keybd_event(0x1B, 0, 0, [IntPtr]::Zero); [U]::keybd_event(0x1B, 0, 2, [IntPtr]::Zero)
+Start-Sleep -Seconds 1
+[U]::mouse_event(4, 0, 0, 0, [IntPtr]::Zero)
+Start-Sleep -Seconds 2
+Check ((Left 'Secret page') -lt (Left 'Test page')) 'Escape cancels a drag'
+Keys '^+{PGUP}'
+Check ((Left 'Test page') -lt (Left 'Secret page')) 'Ctrl+Shift+PageUp moves the tab'
+
+Drag (Center (Named 'Secret page')[0].Handle) @(500, 500)
+$other = Other-Window
+Check ($null -ne $other) 'dragging a tab out opens a window'
+Check ((Named 'Secret page').Count -eq 0) 'the tab left the first window'
+if ($other) {
+    $second = $other.MainWindowHandle
+    Check ((Title $other) -eq 'Secret page - Habrow') "the new window shows the page ($(Title $other))"
+    Capture 'dragged-out'
+    # One above the other, so that both strips can be reached.
+    [U]::ShowWindow($window, 9) | Out-Null
+    [U]::SetWindowPos($window, [IntPtr]::Zero, 0, 0, 1000, 340, 4) | Out-Null
+    [U]::SetWindowPos($second, [IntPtr]::Zero, 0, 350, 1000, 340, 4) | Out-Null
+    Start-Sleep -Seconds 2
+
+    # Both windows keep what they visit.
+    $main = $window
+    $script:window = $second
+    Go 'http://127.0.0.1:8765/page.html?from-second'
+    $script:window = $main
+    Go 'http://127.0.0.1:8765/page.html?from-main'
+    $kept = Get-Content "$env:HABROW_DATA_DIR/history.txt" -Raw
+    Check ($kept -like '*from-second*' -and $kept -like '*from-main*') 'windows do not overwrite each other in the history'
+
+    $target = Center (Named 'Test page')[0].Handle
+    $from = In-Window $second { Center (Named 'Test page')[0].Handle }
+    Drag $from @(($target[0] + 150), $target[1])
+    Check ($other.WaitForExit(10000)) 'the emptied window closes'
+    Start-Sleep -Seconds 3
+    Check ((Named 'Test page').Count -eq 2) "the other window took the tab ($((Buttons $window | Where-Object Visible).Text -join ' | '))"
+    Capture 'merged'
+}
+
+RightClick (Named 'Test page')[1].Handle
+Choose 'Move to new window'
+$other = Other-Window
+Check ($null -ne $other -and (Named 'Test page').Count -eq 1) 'menu moves a tab to a new window'
+if ($other) {
+    [U]::PostMessage($other.MainWindowHandle, 0x10, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
+    $other.WaitForExit(10000) | Out-Null
+}
+
+# A normal tab must not move into a private window.
+[U]::ShowWindow($window, 9) | Out-Null
+[U]::SetWindowPos($window, [IntPtr]::Zero, 0, 0, 1000, 340, 4) | Out-Null
+Keys '^+n'
+$private = Other-Window
+if ($private) {
+    $hidden = $private.MainWindowHandle
+    [U]::SetWindowPos($hidden, [IntPtr]::Zero, 0, 350, 1000, 340, 4) | Out-Null
+    Start-Sleep -Seconds 2
+    $target = In-Window $hidden { Center (Named 'New tab')[0].Handle }
+    [U]::SetForegroundWindow($window) | Out-Null
+    Drag (Center (Named 'Test page')[0].Handle) $target
+    Check ((Named 'Test page').Count -eq 1 -and (In-Window $hidden { (Named 'Test page').Count }) -eq 0) 'a private window refuses a normal tab'
+    [U]::PostMessage($hidden, 0x10, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
+    $private.WaitForExit(10000) | Out-Null
+} else { Check $false 'private window opens for the drag test' }
+[U]::ShowWindow($window, 3) | Out-Null
+Start-Sleep -Seconds 2
+
+function Dialog($title) { [U]::FindWindowEx([IntPtr]::Zero, [IntPtr]::Zero, '#32770', $title) }
+function Answer($dialog, $id) { [U]::PostMessage($dialog, 0x111, [IntPtr]$id, [IntPtr]::Zero) | Out-Null; Start-Sleep -Seconds 5 }
+function Ask-Clear {
+    Press (Named 'Settings and more')[0].Handle
+    Choose 'Clear cookies and cache'
+    Dialog 'Clear cookies and cache'
+}
+Go 'http://127.0.0.1:8765/visit.html?first'
+Go 'http://127.0.0.1:8765/visit.html?before'
+Check ((Title $p) -eq 'seen visit - Habrow') "site data is there ($(Title $p))"
+$dialog = Ask-Clear
+Check ($dialog -ne [IntPtr]::Zero) 'clearing asks first'
+Capture 'clear-confirm'
+Answer $dialog 7
+Go 'http://127.0.0.1:8765/visit.html?after-no'
+Check ((Title $p) -eq 'seen visit - Habrow') "No keeps the site data ($(Title $p))"
+$dialog = Ask-Clear
+Answer $dialog 6
+$done = Dialog 'Habrow'
+Check ($done -ne [IntPtr]::Zero) 'clearing reports the result'
+Capture 'cleared'
+[U]::PostMessage($done, 0x10, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
+Start-Sleep -Seconds 2
+Go 'http://127.0.0.1:8765/visit.html?after-yes'
+Check ((Title $p) -eq 'fresh visit - Habrow') "Yes removes the site data ($(Title $p))"
+Check ((Get-Content "$env:HABROW_DATA_DIR/history.txt" -Raw) -like '*before*') 'clearing keeps the history'
 Stop-Process -Id $p.Id
 Stop-Process -Id $server.Id
 
