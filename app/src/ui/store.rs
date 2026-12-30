@@ -21,8 +21,8 @@ impl Drop for Lock {
     }
 }
 
-/// Waits its turn, so that no window reads a half written file or undoes
-/// another's change.
+/// Waits its turn, so that no window reads a half written file and so that the read, the
+/// change and the write of `update` are not interleaved with another window's.
 fn lock() -> Option<Lock> {
     let mutex = unsafe { CreateMutexW(None, false, w!("Local\\HabrowData")) }.ok()?;
     // A hung window must not hang the others for good.

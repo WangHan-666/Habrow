@@ -64,7 +64,11 @@ Click 'Restore'
 Assert-Layout 'after restore'
 Click 'Maximize'
 Assert-Layout 'after second maximize'
+# Ctrl+D now asks first; Enter saves, so the new tab page has a tile to show.
 [System.Windows.Forms.SendKeys]::SendWait('^d')
+Start-Sleep -Seconds 1
+Capture 'bookmark-dialog'
+[System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
 Start-Sleep -Seconds 1
 Click 'Settings and more'
 [System.Windows.Forms.SendKeys]::SendWait('{UP}{UP}{RIGHT}')

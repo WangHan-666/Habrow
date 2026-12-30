@@ -64,6 +64,34 @@ impl History {
         }
     }
 
+    /// Takes the visit at `index`, which must be one of the list's, out and returns it.
+    pub fn remove(&mut self, index: usize) -> Visit {
+        self.visits.remove(index)
+    }
+
+    /// Forgets every visit made from `since` on, in seconds since 1970, and returns how many.
+    pub fn clear_since(&mut self, since: u64) -> usize {
+        let before = self.visits.len();
+        self.visits.retain(|v| v.time < since);
+        before - self.visits.len()
+    }
+
+    /// The runs of neighbouring visits that `day_of` gives the same key, newest first, as
+    /// `(key, first index, how many)`. Visits are oldest first, and another window may have
+    /// saved an older one after newer ones, so one day can make more than one run.
+    pub fn day_ranges(&self, day_of: impl Fn(u64) -> u64) -> Vec<(u64, usize, usize)> {
+        let mut groups: Vec<(u64, usize, usize)> = Vec::new();
+        for (i, visit) in self.visits.iter().enumerate() {
+            let key = day_of(visit.time);
+            match groups.last_mut() {
+                Some(group) if group.0 == key => group.2 += 1,
+                _ => groups.push((key, i, 1)),
+            }
+        }
+        groups.reverse();
+        groups
+    }
+
     /// Indexes of matching visits, newest first.
     pub fn search(&self, query: &str) -> Vec<usize> {
         let query = query.trim().to_lowercase();

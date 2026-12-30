@@ -11,18 +11,26 @@ use windows::Win32::{
 };
 use windows::core::w;
 
+use super::history::{CLEAR_DAY, CLEAR_HOUR};
 use super::*;
 
-pub const SECTIONS: [&str; 9] = [
+// The sidebar buttons are numbered from `SECTION`, one per section: they must stay clear of
+// every other command id (the tab menu starts at 160, the feature pages at 300).
+const _: () = assert!(SECTION >= 220 && SECTION + (SECTIONS.len() as u16) < 300);
+
+pub const SECTIONS: [&str; 12] = [
     "Ad blocker",
     "Appearance",
     "Search engine",
     "Performance",
+    "Site permissions",
     "Downloads",
     "History",
+    "Bookmarks",
     "Secure DNS",
     "Keyboard shortcuts",
     "About",
+    "Startup",
 ];
 /// In the order of `SECTIONS`.
 const SECTION_ICONS: [&str; SECTIONS.len()] = [
@@ -30,32 +38,47 @@ const SECTION_ICONS: [&str; SECTIONS.len()] = [
     glyph::APPEARANCE,
     glyph::SEARCH,
     glyph::SPEED,
+    glyph::LOCK,
     glyph::DOWNLOAD,
     glyph::HISTORY,
+    glyph::PIN,
     glyph::GLOBE,
     glyph::KEYBOARD,
     glyph::INFO,
+    glyph::HOME,
 ];
-pub const DOWNLOADS_SECTION: usize = 4;
-pub const HISTORY_SECTION: usize = 5;
-const DNS_SECTION: usize = 6;
-pub const SHORTCUTS_SECTION: usize = 7;
+pub const PERMISSIONS_SECTION: usize = 4;
+pub const DOWNLOADS_SECTION: usize = 5;
+pub const HISTORY_SECTION: usize = 6;
+pub const BOOKMARKS_SECTION: usize = 7;
+const DNS_SECTION: usize = 8;
+pub const SHORTCUTS_SECTION: usize = 9;
+/// Last, so that the sections before it keep their numbers.
+pub const STARTUP_SECTION: usize = 11;
 
 /// The address shown for a section, which can also be typed.
 pub fn url(section: usize) -> &'static str {
     match section {
         DOWNLOADS_SECTION => "habrow://downloads",
         HISTORY_SECTION => "habrow://history",
+        BOOKMARKS_SECTION => "habrow://bookmarks",
         _ => "habrow://settings",
     }
 }
 
 pub fn section_of(input: &str) -> Option<usize> {
-    [0, DOWNLOADS_SECTION, HISTORY_SECTION].into_iter().find(|&s| url(s) == input)
+    [0, DOWNLOADS_SECTION, HISTORY_SECTION, BOOKMARKS_SECTION].into_iter().find(|&s| url(s) == input)
+}
+
+/// One visited page as a row: `title<TAB>time`.
+fn visit_row(v: &browser_core::history::Visit) -> (u16, String, Row, usize) {
+    let title = if v.title.is_empty() { &v.url } else { &v.title };
+    let title: String = title.chars().take(70).collect();
+    (HISTORY_ROW, format!("{}\t{}", title.replace('\t', " "), local_time(v.time)), Row::Link, 0)
 }
 
 /// `seconds` since 1970 as local "2026-12-28 17:03".
-fn local_time(seconds: u64) -> String {
+pub(super) fn local_time(seconds: u64) -> String {
     // FILETIME counts 100 ns steps since 1601.
     let ticks = (seconds + 11_644_473_600) * 10_000_000;
     let file = FILETIME { dwLowDateTime: ticks as u32, dwHighDateTime: (ticks >> 32) as u32 };
@@ -89,7 +112,7 @@ impl App {
             }
         }
         if let Some(tab) = self.tabs.get_mut(self.active) {
-            tab.title = if section == DOWNLOADS_SECTION || section == HISTORY_SECTION {
+            tab.title = if matches!(section, DOWNLOADS_SECTION | HISTORY_SECTION | BOOKMARKS_SECTION) {
                 SECTIONS[section].into()
             } else {
                 "Settings".into()
@@ -107,15 +130,11 @@ impl App {
 
     /// The rows of the current section and, for lists, which entry each one is.
     fn rows(&self) -> Vec<(u16, String, Row, usize)> {
-        let s = self.settings;
+        let s = &self.settings;
         let row = |id, text: String, kind| (id, text, kind, 0);
         let info = |text: &str| row(0, text.to_string(), Row::Info);
         match self.section {
-            0 => vec![
-                row(TOGGLE_ADBLOCK, "Block ads and trackers".into(), Row::Switch(s.adblock)),
-                info("Filter lists\tEasyList, EasyPrivacy"),
-                info("Turn off for one site\tCtrl+Shift+A"),
-            ],
+            0 => self.adblock_rows(),
             1 => Theme::ALL
                 .into_iter()
                 .zip(THEME..)
@@ -145,16 +164,33 @@ impl App {
                 rows
             }
             HISTORY_SECTION => {
-                let mut rows = vec![row(CLEAR_HISTORY, "Clear all history".into(), Row::Link)];
-                for i in self.history.search(&self.window_text(self.search)) {
-                    let v = &self.history.visits[i];
-                    let title = if v.title.is_empty() { &v.url } else { &v.title };
-                    let title: String = title.chars().take(70).collect();
-                    let text = format!("{}\t{}", title.replace('\t', " "), local_time(v.time));
-                    rows.push((HISTORY_ROW, text, Row::Link, i));
+                let mut rows = vec![
+                    row(CLEAR_HISTORY, "Clear all history".into(), Row::Link),
+                    row(CLEAR_HOUR, "Clear last hour".into(), Row::Link),
+                    row(CLEAR_DAY, "Clear last 24 hours".into(), Row::Link),
+                ];
+                let query = self.window_text(self.search);
+                if query.trim().is_empty() {
+                    // A heading per day, newest first, with that day's visits under it.
+                    let day = |t: u64| {
+                        local_time(t)
+                            .bytes()
+                            .take(10)
+                            .filter(u8::is_ascii_digit)
+                            .fold(0, |k, d| k * 10 + u64::from(d - b'0'))
+                    };
+                    for (_, first, count) in self.history.day_ranges(day) {
+                        let time = self.history.visits[first].time;
+                        rows.push((0, self.history_day(time), Row::Info, 0));
+                        rows.extend((first..first + count).rev().map(|i| visit_row(&self.history.visits[i])));
+                    }
+                } else {
+                    rows.extend(
+                        self.history.search(&query).into_iter().map(|i| visit_row(&self.history.visits[i])),
+                    );
                 }
-                // Only the "clear" row: say whether there is nothing, or nothing found.
-                if rows.len() == 1 {
+                // Only the "clear" rows: say whether there is nothing, or nothing found.
+                if rows.len() == 3 {
                     let none = self.history.visits.is_empty();
                     rows.push(info(if none { "Pages you visit appear here" } else { "No matches" }));
                 }
@@ -166,10 +202,22 @@ impl App {
                     .zip(DNS_WITH..)
                     .map(|(d, id)| row(id, d.name().into(), Row::Choice(d == s.dns)))
                     .collect();
+                if s.dns == Dns::Custom {
+                    let server = if s.dns_template.is_empty() {
+                        "no server given, the system resolver is used".to_string()
+                    } else {
+                        s.dns_template.clone()
+                    };
+                    rows.push(info(&format!("Custom server\t{server}")));
+                }
                 rows.push(info("Takes effect after you restart Habrow"));
+                rows.push(info("If the secure DNS service cannot be reached, sites do not load"));
                 rows.push(info("AdGuard DNS also blocks many ad domains"));
                 rows
             }
+            PERMISSIONS_SECTION => self.permission_rows(),
+            BOOKMARKS_SECTION => self.bookmark_rows(),
+            STARTUP_SECTION => self.startup_rows(),
             SHORTCUTS_SECTION => KEYS.lines().map(info).collect(),
             _ => vec![
                 info(concat!("Habrow\t", env!("CARGO_PKG_VERSION"))),
@@ -182,7 +230,7 @@ impl App {
         self.scale(match self.section {
             SHORTCUTS_SECTION => 32,
             DOWNLOADS_SECTION => 56,
-            HISTORY_SECTION => 40,
+            HISTORY_SECTION | BOOKMARKS_SECTION => 40,
             _ => 52,
         })
     }

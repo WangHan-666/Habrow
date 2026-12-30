@@ -3,8 +3,10 @@
 use std::{cell::RefCell, rc::Rc};
 
 use browser_core::{
-    adblock::{COLLECT_NAMES, apply_script},
-    browsing,
+    adblock::{COLLECT_NAMES, OBSERVER_SCRIPT, apply_script},
+    logging::{Event, Level},
+    navigation,
+    permissions::Kind,
 };
 use webview2_com::{Microsoft::Web::WebView2::Win32::*, *};
 use windows::{
@@ -22,7 +24,23 @@ pub struct Page {
     pub url: String,
     /// Target of the latest top-level navigation.
     pub target: String,
+    /// The address the user just submitted from the address bar, until the navigation
+    /// it starts begins. It is the only way a local file is opened.
+    pub typed: Option<String>,
+    /// The next navigation was started by the browser itself (reload, back, forward), so it
+    /// may return to a local file the user opened on purpose.
+    pub ours: bool,
+    /// Whether the navigation under way was started by the user.
+    pub user: bool,
+    /// Names the page has posted since it started loading; bounded, for a page may post freely.
+    pub messages: u32,
     pub blocked: u32,
+}
+
+/// Notes that the user gave `url` to the address bar. Call it right before `Navigate`
+/// with the same address.
+pub fn note_typed(page: &Rc<RefCell<Page>>, url: &str) {
+    page.borrow_mut().typed = Some(url.to_string());
 }
 
 pub fn create_environment(data_dir: &str) -> Result<()> {
@@ -33,7 +51,25 @@ pub fn create_environment(data_dir: &str) -> Result<()> {
         }
         Ok(())
     }));
-    unsafe { CreateCoreWebView2EnvironmentWithOptions(None, &HSTRING::from(data_dir), None, &handler) }
+    // A privacy browser does not sign the user into sites with their Windows account.
+    // Without the options, WebView2 keeps whatever its own defaults are.
+    let options = CoreWebView2EnvironmentOptions::default();
+    let options: ICoreWebView2EnvironmentOptions = options.into();
+    let options = unsafe {
+        // Nor upload crash data, nor run browser extensions that Habrow has no way to
+        // manage. Those two are best effort: the runtime may be older than them.
+        options.SetAllowSingleSignOnUsingOSPrimaryAccount(false).ok().map(|()| options).inspect(|options| {
+            if let Ok(more) = options.cast::<ICoreWebView2EnvironmentOptions3>() {
+                let _ = more.SetIsCustomCrashReportingEnabled(true);
+            }
+            if let Ok(more) = options.cast::<ICoreWebView2EnvironmentOptions6>() {
+                let _ = more.SetAreBrowserExtensionsEnabled(false);
+            }
+        })
+    };
+    unsafe {
+        CreateCoreWebView2EnvironmentWithOptions(None, &HSTRING::from(data_dir), options.as_ref(), &handler)
+    }
 }
 
 /// With `private`, the page's cookies and storage are kept in memory only.
@@ -127,21 +163,24 @@ fn run_script(view: &ICoreWebView2, script: &str) {
 /// Hides what the filter lists say to hide on the current page. Rules for the
 /// site are added `first`; generic ones depend on the names the page uses, so
 /// this runs again when the page has finished loading.
-// leancraft-debt: elements added after loading only match rules already applied;
-// revisit when ads that scripts insert later are reported.
 fn hide_ads(view: &ICoreWebView2, first: bool) {
     let url = text(|v| unsafe { view.Source(v) });
     let Some(cosmetic) = ui::cosmetic(&url) else { return };
     if first && !cosmetic.css.is_empty() {
+        ui::adblock::note_hidden(cosmetic.rule_count());
         run_script(view, &apply_script(&cosmetic.css));
     }
     let page = view.clone();
     let done = ExecuteScriptCompletedHandler::create(Box::new(move |result, names| {
         // The tab may have moved on while the page was answering.
         if result.is_ok() && text(|v| unsafe { page.Source(v) }) == url {
-            let css = ui::generic_css(&cosmetic, &names);
+            let css = ui::adblock::hidden_css(&cosmetic, &names, first);
             if !css.is_empty() {
                 run_script(&page, &apply_script(&css));
+            }
+            // From now on the page itself reports the names that appear.
+            if cosmetic.is_generic() {
+                run_script(&page, OBSERVER_SCRIPT);
             }
         }
         Ok(())
@@ -149,8 +188,17 @@ fn hide_ads(view: &ICoreWebView2, first: bool) {
     let _ = unsafe { view.ExecuteScript(&HSTRING::from(COLLECT_NAMES), &done) };
 }
 
+/// Most messages with class and id names a page may post while it loads.
+const MAX_MESSAGES: u32 = 50;
+
+/// Marks the next navigation of the page as started by the browser itself: a reload, back or
+/// forward, which may return to a local file the user opened on purpose.
+pub fn ours(page: &Rc<RefCell<Page>>) {
+    page.borrow_mut().ours = true;
+}
+
 /// Reads a string that WebView2 allocates for the caller.
-fn text(get: impl FnOnce(*mut PWSTR) -> Result<()>) -> String {
+pub(crate) fn text(get: impl FnOnce(*mut PWSTR) -> Result<()>) -> String {
     let mut value = PWSTR::null();
     match get(&mut value) {
         Ok(()) => take_pwstr(value),
@@ -158,13 +206,33 @@ fn text(get: impl FnOnce(*mut PWSTR) -> Result<()>) -> String {
     }
 }
 
-fn flag(get: impl FnOnce(*mut BOOL) -> Result<()>) -> bool {
+pub(crate) fn flag(get: impl FnOnce(*mut BOOL) -> Result<()>) -> bool {
     let mut value = BOOL::default();
     get(&mut value).is_ok() && value.as_bool()
 }
 
 fn without_fragment(url: &str) -> &str {
     url.split('#').next().unwrap_or(url)
+}
+
+/// The fixed name of a WebView2 permission kind, as `permissions::Kind` spells it.
+/// Anything newer than this version is unknown, and is asked about as such.
+pub(crate) const fn permission_kind(kind: COREWEBVIEW2_PERMISSION_KIND) -> &'static str {
+    match kind {
+        COREWEBVIEW2_PERMISSION_KIND_MICROPHONE => Kind::Microphone.name(),
+        COREWEBVIEW2_PERMISSION_KIND_CAMERA => Kind::Camera.name(),
+        COREWEBVIEW2_PERMISSION_KIND_GEOLOCATION => Kind::Geolocation.name(),
+        COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS => Kind::Notifications.name(),
+        COREWEBVIEW2_PERMISSION_KIND_OTHER_SENSORS => Kind::OtherSensors.name(),
+        COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ => Kind::ClipboardRead.name(),
+        COREWEBVIEW2_PERMISSION_KIND_MULTIPLE_AUTOMATIC_DOWNLOADS => Kind::AutomaticDownloads.name(),
+        COREWEBVIEW2_PERMISSION_KIND_FILE_READ_WRITE => Kind::FileSystem.name(),
+        COREWEBVIEW2_PERMISSION_KIND_LOCAL_FONTS => Kind::LocalFonts.name(),
+        COREWEBVIEW2_PERMISSION_KIND_MIDI_SYSTEM_EXCLUSIVE_MESSAGES => Kind::MidiSystemExclusive.name(),
+        COREWEBVIEW2_PERMISSION_KIND_WINDOW_MANAGEMENT => Kind::WindowManagement.name(),
+        COREWEBVIEW2_PERMISSION_KIND_AUTOPLAY => Kind::Autoplay.name(),
+        _ => Kind::Unknown.name(),
+    }
 }
 
 fn resource_type(context: COREWEBVIEW2_WEB_RESOURCE_CONTEXT) -> &'static str {
@@ -238,8 +306,29 @@ pub fn attach(
         view.add_NavigationStarting(
             &NavigationStartingEventHandler::create(Box::new(move |_, args| {
                 if let Some(args) = args {
+                    let uri = text(|v| args.Uri(v));
+                    let (typed, ours) = {
+                        let mut page = state.borrow_mut();
+                        // Only the navigation the user asked for counts as typed.
+                        let typed =
+                            page.typed.take().is_some_and(|t| without_fragment(&t) == without_fragment(&uri));
+                        (typed, std::mem::take(&mut page.ours))
+                    };
+                    let typed = typed || ours;
+                    {
+                        let mut page = state.borrow_mut();
+                        page.user = typed || flag(|v| args.IsUserInitiated(v));
+                        page.messages = 0;
+                    }
+                    if navigation::check(&uri, typed) == navigation::Verdict::Cancel {
+                        args.SetCancel(true)?;
+                        if navigation::is_local_file(&uri) {
+                            ui::log::write(Level::Warn, Event::LocalFileBlocked);
+                        }
+                        return Ok(());
+                    }
                     let mut page = state.borrow_mut();
-                    page.target = text(|v| args.Uri(v));
+                    page.target = uri;
                     page.blocked = 0;
                     drop(page);
                     ui::set_loading(tab, true);
@@ -378,8 +467,9 @@ pub fn attach(
                     let operation = args.DownloadOperation()?;
                     let path = text(|v| args.ResultFilePath(v));
                     let url = text(|v| operation.Uri(v));
-                    // Files that can run code keep WebView2's panel and its warnings.
-                    if !browsing::is_risky(&path) {
+                    // Files that can run code, and anything outside the Downloads folder,
+                    // keep WebView2's panel and its warnings.
+                    if ui::actions::takes_over(&path) {
                         args.SetHandled(true)?;
                     }
                     ui::download_started(operation, url, path);
@@ -405,10 +495,125 @@ pub fn attach(
             )?;
         }
 
+        // The page asks for a permission. The prompt runs a message loop of its own, so it
+        // is shown with nothing borrowed, and it answers and completes the request once.
+        view.add_PermissionRequested(
+            &PermissionRequestedEventHandler::create(Box::new(move |_, args| {
+                let Some(args) = args else { return Ok(()) };
+                let Ok(deferral) = args.GetDeferral() else {
+                    // Without the deferral the answer has to be given at once, and is no.
+                    return args.SetState(COREWEBVIEW2_PERMISSION_STATE_DENY);
+                };
+                ui::requested(tab, args, deferral);
+                Ok(())
+            })),
+            &mut token,
+        )?;
+
+        // A page asks to start another program. Without a click or key of the user it may
+        // not; with one, WebView2's own confirmation is left to ask.
+        if let Ok(view) = view.cast::<ICoreWebView2_18>() {
+            view.add_LaunchingExternalUriScheme(
+                &LaunchingExternalUriSchemeEventHandler::create(Box::new(move |_, args| {
+                    let Some(args) = args else { return Ok(()) };
+                    if !flag(|v| args.IsUserInitiated(v)) {
+                        args.SetCancel(true)?;
+                        ui::log::write(Level::Warn, Event::ExternalProgramBlocked);
+                    }
+                    Ok(())
+                })),
+                &mut token,
+            )?;
+        }
+
+        // A renderer died: the page is reloaded or the user is asked. The engine itself
+        // dying ends every page. Other processes are started again by WebView2 itself.
+        view.add_ProcessFailed(
+            &ProcessFailedEventHandler::create(Box::new(move |_, args| {
+                let Some(args) = args else { return Ok(()) };
+                let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND::default();
+                args.ProcessFailedKind(&mut kind)?;
+                // A frame of the page may have a renderer of its own. Its death is nothing the
+                // page must be reloaded for, so only a failure of the page itself counts.
+                // Anything that cannot be read counts as the page itself.
+                let page_itself = args
+                    .cast::<ICoreWebView2ProcessFailedEventArgs2>()
+                    .ok()
+                    .and_then(|args| args.FrameInfosForFailedProcess().ok())
+                    .and_then(|frames| frames.GetIterator().ok())
+                    .and_then(|frames| {
+                        let mut more = BOOL::default();
+                        frames.MoveNext(&mut more).ok()?;
+                        Some(more.as_bool())
+                    })
+                    .is_none_or(|has_frames| !has_frames);
+                match kind {
+                    COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED if page_itself => {
+                        ui::process_failed(tab)
+                    }
+                    COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED => {
+                        ui::log::write(Level::Warn, Event::ProcessFailed)
+                    }
+                    COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED => ui::engine_failed(),
+                    _ => ui::log::write(Level::Warn, Event::ProcessFailed),
+                }
+                Ok(())
+            })),
+            &mut token,
+        )?;
+
+        // A page that fills the window hides the toolbar.
+        view.add_ContainsFullScreenElementChanged(
+            &ContainsFullScreenElementChangedEventHandler::create(Box::new(move |view, _| {
+                if let Some(view) = view {
+                    ui::set_fullscreen(tab, flag(|v| view.ContainsFullScreenElement(v)));
+                }
+                Ok(())
+            })),
+            &mut token,
+        )?;
+
+        // A page that loaded well is given the benefit of the doubt again.
+        let state = page.clone();
+        view.add_NavigationCompleted(
+            &NavigationCompletedEventHandler::create(Box::new(move |_, args| {
+                if args.is_some_and(|args| flag(|v| args.IsSuccess(v))) {
+                    ui::navigated(tab, state.borrow().user);
+                }
+                Ok(())
+            })),
+            &mut token,
+        )?;
+
         // The status bar is ours; WebView2's own would overlap the page.
         let settings = view.Settings()?;
         settings.SetIsStatusBarEnabled(false)?;
         settings.SetIsZoomControlEnabled(true)?;
+        // Pages may post one thing: the class and id names that appear after loading, for the
+        // generic hiding rules. The handler takes that and nothing else, and only a bounded
+        // number of messages per page: a page may post as fast as it likes.
+        let state = page.clone();
+        settings.SetIsWebMessageEnabled(true)?;
+        view.add_WebMessageReceived(
+            &WebMessageReceivedEventHandler::create(Box::new(move |view, args| {
+                let (Some(view), Some(args)) = (view, args) else { return Ok(()) };
+                let allowed = {
+                    let mut page = state.borrow_mut();
+                    page.messages += 1;
+                    page.messages <= MAX_MESSAGES
+                };
+                let mut json = PWSTR::null();
+                if allowed && args.WebMessageAsJson(&mut json).is_ok() {
+                    let source = text(|v| view.Source(v));
+                    let css = ui::adblock::live_css(&source, &take_pwstr(json));
+                    if !css.is_empty() {
+                        run_script(&view, &apply_script(&css));
+                    }
+                }
+                Ok(())
+            })),
+            &mut token,
+        )?;
         Ok(view)
     }
 }

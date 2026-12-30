@@ -23,3 +23,9 @@ rustc-ice-*.txt
 #  option (not recommended) you can uncomment the following to ignore the entire idea folder.
 #.idea/
 /target
+
+# Screenshots captured by scripts/screenshot.ps1 and scripts/features.ps1
+screenshots/
+
+# Temporary files of Habrow's own atomic writes (*.part<pid>), left behind by a crash
+*.part*

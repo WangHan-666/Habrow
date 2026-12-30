@@ -2,13 +2,7 @@
 
 /// Files that can run code. The browser never opens these itself.
 pub fn is_risky(path: &str) -> bool {
-    const RISKY: [&str; 28] = [
-        "appx", "bat", "chm", "cmd", "com", "cpl", "exe", "hta", "img", "iso", "jar", "js", "jse", "lnk",
-        "msc", "msi", "msix", "msp", "pif", "ps1", "reg", "scr", "url", "vbe", "vbs", "vhd", "wsf", "wsh",
-    ];
-    // Windows ignores trailing dots and spaces when it opens a file.
-    let name = path.trim_end_matches(['.', ' ']);
-    name.rsplit_once('.').is_some_and(|(_, ext)| RISKY.contains(&ext.to_ascii_lowercase().as_str()))
+    crate::downloads::classify(path) == crate::downloads::Safety::Dangerous
 }
 
 pub fn format_size(bytes: i64) -> String {

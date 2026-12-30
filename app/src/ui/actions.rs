@@ -1,10 +1,22 @@
 //! Downloads, history, zoom and the per tab actions.
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::{
+    sync::OnceLock,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
-use browser_core::browsing::{format_size, is_risky, zoom_step};
+use browser_core::{
+    browsing::{format_size, zoom_step},
+    downloads::{Safety, classify, display_name, file_name, in_folder},
+};
 use windows::{
-    Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::*},
+    Win32::{
+        System::Com::CoTaskMemFree,
+        UI::{
+            Shell::{FOLDERID_Downloads, KF_FLAG_DEFAULT, SHGetKnownFolderPath, ShellExecuteW},
+            WindowsAndMessaging::*,
+        },
+    },
     core::{HSTRING, Interface, PCWSTR, w},
 };
 
@@ -30,8 +42,9 @@ pub enum State {
 }
 
 impl Download {
+    /// As the lists and dialogs show it: nothing in it can hide the real extension.
     pub fn name(&self) -> String {
-        self.path.rsplit(['\\', '/']).next().unwrap_or(&self.path).replace('\t', " ")
+        display_name(file_name(&self.path))
     }
 
     pub(super) fn unfinished(&self) -> bool {
@@ -106,11 +119,55 @@ fn shell(verb: PCWSTR, file: PCWSTR, arguments: PCWSTR) {
     }
 }
 
+/// Opens the file with whatever Windows opens it with. Only for files that cannot run code.
+fn open_file(path: &str) {
+    shell(w!("open"), PCWSTR(HSTRING::from(path).as_ptr()), PCWSTR::null());
+}
+
+/// Opens Explorer with the file picked out. Without the file, Explorer would open
+/// Documents instead, so then nothing happens.
+fn show_in_folder(d: &Download) {
+    if std::fs::metadata(&d.path).is_err() {
+        return;
+    }
+    // Windows paths cannot contain quotes, so the argument cannot be broken out of.
+    let argument = HSTRING::from(format!("/select,\"{}\"", d.path));
+    shell(w!("open"), w!("explorer.exe"), PCWSTR(argument.as_ptr()));
+}
+
 pub fn open_downloads_folder() {
     shell(w!("open"), w!("shell:Downloads"), PCWSTR::null());
 }
 
-fn now() -> u64 {
+/// The user's Downloads folder, asked for once. `None` when Windows would not tell:
+/// then no path counts as inside it, and WebView2 looks after every download.
+fn downloads_folder() -> Option<&'static str> {
+    static FOLDER: OnceLock<Option<String>> = OnceLock::new();
+    FOLDER
+        .get_or_init(|| {
+            // SAFETY: the call only reads its arguments and hands back a string that
+            // Windows allocates for the caller.
+            let read = unsafe { SHGetKnownFolderPath(&FOLDERID_Downloads, KF_FLAG_DEFAULT, None) };
+            read.ok().map(|path| {
+                // SAFETY: on success Windows has put a null-terminated string there.
+                let text = String::from_utf16_lossy(unsafe { path.as_wide() });
+                // SAFETY: the documentation of the call says to free the string this way.
+                unsafe { CoTaskMemFree(Some(path.as_ptr().cast())) };
+                text
+            })
+        })
+        .as_deref()
+}
+
+/// Whether Habrow, rather than WebView2's own panel, looks after a download to `path`:
+/// only a file that cannot run code, and only directly inside the Downloads folder,
+/// where WebView2 puts downloads unless something else chose the place.
+pub fn takes_over(path: &str) -> bool {
+    downloads_folder().is_some_and(|folder| classify(path) != Safety::Dangerous && in_folder(path, folder))
+}
+
+/// Seconds since 1970. The history page uses it as well.
+pub(super) fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
@@ -134,6 +191,7 @@ impl App {
         let tab = self.tabs.remove(from);
         self.tabs.insert(to.min(self.tabs.len()), tab);
         self.active = self.tabs.iter().position(|t| t.id == active).unwrap_or(0);
+        self.mark_dirty();
         self.layout();
         self.refresh();
     }
@@ -141,6 +199,7 @@ impl App {
     pub(super) fn toggle_pin(&mut self, index: usize) {
         self.tabs[index].pinned = !self.tabs[index].pinned;
         let pinned = self.tabs.iter().enumerate().filter(|(i, t)| *i != index && t.pinned).count();
+        self.mark_dirty();
         self.move_tab(index, pinned);
     }
 
@@ -197,6 +256,8 @@ impl App {
     }
 
     pub(super) fn record_visit(&mut self, tab: u64) {
+        // A page was reached: the address the tab shows is what the session keeps.
+        self.mark_dirty();
         if self.private {
             return;
         }
@@ -258,6 +319,10 @@ impl App {
         url: String,
         path: String,
     ) {
+        // WebView2 keeps this one, with its own warnings.
+        if classify(&path) == Safety::Dangerous {
+            log::write(Level::Warn, Event::DownloadDangerous);
+        }
         let mut download =
             Download { path, url, operation: Some(operation), received: 0, total: 0, state: State::Active };
         download.poll();
@@ -314,7 +379,7 @@ impl App {
         let d = &self.files[index];
         let mut entries = Vec::new();
         match d.state {
-            State::Done if !is_risky(&d.path) => {
+            State::Done if classify(&d.path) != Safety::Dangerous => {
                 entries.push(menu::item(FILE_OPEN, glyph::OPEN, "Open file", ""));
             }
             State::Active => {
@@ -337,14 +402,14 @@ impl App {
     pub(super) fn download_action(&mut self, command: u16, index: usize) {
         let Some(d) = self.files.get(index) else { return };
         match command {
-            FILE_OPEN if !is_risky(&d.path) => {
-                shell(w!("open"), PCWSTR(HSTRING::from(&d.path).as_ptr()), PCWSTR::null());
-            }
-            // Windows paths cannot contain quotes, so the argument cannot be broken out of.
-            FILE_OPEN | FILE_SHOW => {
-                let argument = HSTRING::from(format!("/select,\"{}\"", d.path));
-                shell(w!("open"), w!("explorer.exe"), PCWSTR(argument.as_ptr()));
-            }
+            FILE_OPEN => match classify(&d.path) {
+                // Only shown, never opened: WebView2 and Windows then ask the user themselves.
+                Safety::Dangerous => show_in_folder(d),
+                // The question is asked outside the state, see `confirm_open_file`.
+                Safety::Caution => self.ask_open(index),
+                Safety::Safe => open_file(&d.path),
+            },
+            FILE_SHOW => show_in_folder(d),
             FILE_PAUSE | FILE_RESUME | FILE_CANCEL => {
                 if let Some(op) = &d.operation {
                     let _ = unsafe {
@@ -374,5 +439,57 @@ impl App {
                 let _ = unsafe { view.CloseDefaultDownloadDialog() };
             }
         }
+    }
+
+    /// Opens `index`, a finished download, after asking when it may contain programs.
+    pub(super) fn open_download(&mut self, index: usize) {
+        match self.files.get(index).map(|d| classify(&d.path)) {
+            Some(Safety::Safe) => open_file(&self.files[index].path),
+            Some(Safety::Caution) => self.ask_open(index),
+            _ => {}
+        }
+    }
+
+    /// The confirmation is a dialog, which must not open while the state is borrowed.
+    fn ask_open(&mut self, index: usize) {
+        self.picked_file = index;
+        // Posted straight to the window: `post` would need the state, which is borrowed here,
+        // and a command that needs it is dropped.
+        // SAFETY: a message to our own window, which lives as long as the state.
+        unsafe {
+            let _ = PostMessageW(
+                Some(self.window),
+                WM_COMMAND,
+                WPARAM(super::commands::OPEN_CAUTION_FILE as usize),
+                LPARAM(0),
+            );
+        }
+    }
+}
+
+/// Asks whether a file that may contain programs may be opened, and opens it on "Yes".
+/// Runs while the state is not borrowed, so the window keeps answering messages meanwhile.
+pub(super) fn confirm_open_file(window: HWND, index: usize) {
+    // The list may have changed, and a file that was replaced meanwhile is not opened.
+    let Some((path, name)) = with(|app| {
+        let d = app.files.get(index).filter(|d| classify(&d.path) == Safety::Caution)?;
+        Some((d.path.clone(), d.name()))
+    })
+    .flatten() else {
+        return;
+    };
+    let text = format!("\"{name}\" can contain programs. Open it only if you trust this file.");
+    // SAFETY: plain arguments that are valid for the whole call.
+    let answer = unsafe {
+        MessageBoxW(
+            Some(window),
+            &HSTRING::from(text),
+            w!("Open file"),
+            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+        )
+    };
+    if answer == IDYES {
+        log::write(Level::Info, Event::DownloadOpenedAfterWarning);
+        open_file(&path);
     }
 }

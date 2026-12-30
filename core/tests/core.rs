@@ -89,13 +89,15 @@ fn rejects_bad_downloads() {
 
 #[test]
 fn settings_round_trip_and_damage() {
-    use browser_core::settings::{Dns, Search, Settings, Theme};
+    use browser_core::settings::{Dns, Search, Settings, Startup, Theme};
     let s = Settings {
         search: Search::Bing,
         theme: Theme::Dark,
         adblock: false,
         suspend: false,
         dns: Dns::Quad9,
+        dns_template: String::new(),
+        startup: Startup::NewTab,
     };
     assert_eq!(Settings::parse(&s.serialize()), s);
     assert_eq!(Settings::parse("junk\nsearch=Nope\nadblock=???"), Settings::default());

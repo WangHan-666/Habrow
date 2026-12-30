@@ -205,6 +205,8 @@ pub fn detach(button: HWND, at: POINT) {
         if private {
             command.arg("--private");
         }
+        // A window of its own, not one that puts back what other windows left open.
+        command.arg("--new-window");
         command.arg(format!("--at={},{}", at.x, at.y));
         if !url.is_empty() {
             command.arg(url);

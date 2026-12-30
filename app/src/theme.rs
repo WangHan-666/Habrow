@@ -21,6 +21,7 @@ pub mod glyph {
     pub const SPEED: &str = "\u{EC4A}";
     pub const GLOBE: &str = "\u{E774}";
     pub const INFO: &str = "\u{E946}";
+    pub const HOME: &str = "\u{E80F}";
     pub const FIT: &str = "\u{E9A6}";
     pub const PRIVATE: &str = "\u{E727}";
     pub const UNDO: &str = "\u{E7A7}";
