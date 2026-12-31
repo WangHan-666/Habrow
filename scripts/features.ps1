@@ -474,6 +474,20 @@ Go 'http://127.0.0.1:8765/visit.html?after-yes'
 Check ((Title $p) -eq 'fresh visit - Habrow') "Yes removes the site data ($(Title $p))"
 Check ((Get-Content "$env:HABROW_DATA_DIR/history.txt" -Raw) -like '*before*') 'clearing keeps the history'
 Stop-Process -Id $p.Id
+
+# A page may open a popup only after a click, also while ads are being hidden.
+Set-Content "$site/popups.html" @'
+<title>popups</title>
+<button style="position:fixed;inset:0;width:100%;height:100%" onclick="window.open('/asked.html')">Open</button>
+<script>setTimeout(() => window.open('/unasked.html'), 500)</script>
+'@
+Set-Content "$site/asked.html" '<title>Asked for</title>'
+Set-Content "$site/unasked.html" '<title>Not asked for</title>'
+Start-Browser 'http://127.0.0.1:8765/popups.html'
+Check ((Named 'Not asked for').Count -eq 0) 'a popup without a click is blocked'
+Click 500 400
+Check ((Named 'Asked for').Count -eq 1) 'a popup after a click opens'
+Stop-Process -Id $p.Id
 Stop-Process -Id $server.Id
 
 # DNS: an unreachable secure server must break name lookups, a real one must not.

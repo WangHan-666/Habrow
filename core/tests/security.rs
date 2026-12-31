@@ -391,3 +391,14 @@ fn recovery_starts_over_after_a_good_page_and_when_time_goes_backwards() {
     // A clock set back does not make old failures young again: they still count.
     assert_eq!(recovery.failed(900), Action::TellUser);
 }
+
+#[test]
+fn page_scripts_run_without_counting_as_a_click() {
+    use browser_core::adblock::{evaluated, evaluation};
+    let params: serde_json::Value = serde_json::from_str(&evaluation("a(\"b\")")).unwrap();
+    assert_eq!(params["expression"], "a(\"b\")");
+    assert_eq!(params["userGesture"], false);
+    assert_eq!(evaluated(r#"{"result":{"value":{"c":["x"]}}}"#), r#"{"c":["x"]}"#);
+    assert_eq!(evaluated(r#"{"result":{"type":"undefined"}}"#), "");
+    assert_eq!(evaluated("junk"), "");
+}

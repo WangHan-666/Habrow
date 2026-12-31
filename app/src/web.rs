@@ -3,7 +3,7 @@
 use std::{cell::RefCell, rc::Rc};
 
 use browser_core::{
-    adblock::{COLLECT_NAMES, OBSERVER_SCRIPT, apply_script},
+    adblock::{COLLECT_NAMES, OBSERVER_SCRIPT, apply_script, evaluated, evaluation},
     logging::{Event, Level},
     navigation,
     permissions::Kind,
@@ -155,9 +155,17 @@ fn clear_profile(controller: &ICoreWebView2Controller, done: impl Fn(bool) + 'st
     }
 }
 
-fn run_script(view: &ICoreWebView2, script: &str) {
-    let done = ExecuteScriptCompletedHandler::create(Box::new(|_, _| Ok(())));
-    let _ = unsafe { view.ExecuteScript(&HSTRING::from(script), &done) };
+/// Runs `script` in the page and hands its value to `then`. Never use
+/// `ExecuteScript` for this; see `adblock::evaluation`.
+fn run_script(view: &ICoreWebView2, script: &str, then: impl FnOnce(String) + 'static) {
+    let done = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |result, answer| {
+        if result.is_ok() {
+            then(evaluated(&answer));
+        }
+        Ok(())
+    }));
+    let parameters = HSTRING::from(evaluation(script));
+    let _ = unsafe { view.CallDevToolsProtocolMethod(w!("Runtime.evaluate"), &parameters, &done) };
 }
 
 /// Hides what the filter lists say to hide on the current page. Rules for the
@@ -168,24 +176,22 @@ fn hide_ads(view: &ICoreWebView2, first: bool) {
     let Some(cosmetic) = ui::cosmetic(&url) else { return };
     if first && !cosmetic.css.is_empty() {
         ui::adblock::note_hidden(cosmetic.rule_count());
-        run_script(view, &apply_script(&cosmetic.css));
+        run_script(view, &apply_script(&cosmetic.css), |_| ());
     }
     let page = view.clone();
-    let done = ExecuteScriptCompletedHandler::create(Box::new(move |result, names| {
+    run_script(view, COLLECT_NAMES, move |names| {
         // The tab may have moved on while the page was answering.
-        if result.is_ok() && text(|v| unsafe { page.Source(v) }) == url {
+        if text(|v| unsafe { page.Source(v) }) == url {
             let css = ui::adblock::hidden_css(&cosmetic, &names, first);
             if !css.is_empty() {
-                run_script(&page, &apply_script(&css));
+                run_script(&page, &apply_script(&css), |_| ());
             }
             // From now on the page itself reports the names that appear.
             if cosmetic.is_generic() {
-                run_script(&page, OBSERVER_SCRIPT);
+                run_script(&page, OBSERVER_SCRIPT, |_| ());
             }
         }
-        Ok(())
-    }));
-    let _ = unsafe { view.ExecuteScript(&HSTRING::from(COLLECT_NAMES), &done) };
+    });
 }
 
 /// Most messages with class and id names a page may post while it loads.
@@ -607,7 +613,7 @@ pub fn attach(
                     let source = text(|v| view.Source(v));
                     let css = ui::adblock::live_css(&source, &take_pwstr(json));
                     if !css.is_empty() {
-                        run_script(&view, &apply_script(&css));
+                        run_script(&view, &apply_script(&css), |_| ());
                     }
                 }
                 Ok(())

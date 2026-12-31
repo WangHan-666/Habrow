@@ -114,6 +114,20 @@ pub fn apply_script(css: &str) -> String {
     )
 }
 
+/// Parameters for DevTools' `Runtime.evaluate`, which runs `script` without
+/// counting as a click. WebView2's `ExecuteScript` does count as one, and a
+/// page could then open popups nobody asked for.
+pub fn evaluation(script: &str) -> String {
+    serde_json::json!({ "expression": script, "returnByValue": true, "userGesture": false }).to_string()
+}
+
+/// The value in the answer to [`evaluation`], as JSON; empty if there is none.
+pub fn evaluated(answer: &str) -> String {
+    let answer = serde_json::from_str::<serde_json::Value>(answer).unwrap_or_default();
+    let value = &answer["result"]["value"];
+    if value.is_null() { String::new() } else { value.to_string() }
+}
+
 /// Class and id names from a report the page sent: the return value of [`COLLECT_NAMES`] or a
 /// message from [`OBSERVER_SCRIPT`]. The page writes that text, so it must be an object whose
 /// `c` and `i` are arrays of strings and nothing else, with at most [`MAX_NAMES`] names in
