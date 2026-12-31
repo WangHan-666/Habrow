@@ -30,6 +30,7 @@ pub mod glyph {
     pub const DELETE: &str = "\u{E74D}";
     pub const SELECT_ALL: &str = "\u{E8B3}";
     pub const PIN: &str = "\u{E718}";
+    pub const STAR: &str = "\u{E734}";
     pub const COPY: &str = "\u{E8C8}";
     pub const VOLUME: &str = "\u{E767}";
     pub const MUTE: &str = "\u{E74F}";
@@ -618,9 +619,17 @@ pub fn draw_button(draw: &NMCUSTOMDRAW) -> bool {
                 // A long title stops before the value, and the value before the arrow.
                 let label_area =
                     if value.is_empty() { room } else { RECT { right: area.right - px(180), ..area } };
-                text(dc, label, label_area, p.fonts.ui, c.text, DT_LEFT | DT_END_ELLIPSIS);
-                let arrow = if kind == Row::Link { px(28) } else { 0 };
-                let value_area = RECT { right: area.right - arrow, ..area };
+                // Notes and headings are quieter than the rows that can be clicked.
+                let ink = if kind == Row::Info && value.is_empty() { c.muted } else { c.text };
+                text(dc, label, label_area, p.fonts.ui, ink, DT_LEFT | DT_END_ELLIPSIS);
+                // The value stops before whatever is drawn at the end of the row.
+                let taken = match kind {
+                    Row::Link => px(28),
+                    Row::Switch(_) => px(52),
+                    Row::Choice(_) => px(30),
+                    Row::Info | Row::Progress(_) => 0,
+                };
+                let value_area = RECT { right: area.right - taken, ..area };
                 text(dc, value, value_area, p.fonts.ui, c.muted, DT_RIGHT);
                 let y = (r.top + r.bottom) / 2;
                 let at = |left: i32, right: i32, half: i32| RECT {

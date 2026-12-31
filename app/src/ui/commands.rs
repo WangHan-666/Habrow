@@ -446,8 +446,8 @@ fn main_menu() -> Vec<menu::Entry> {
         item(HISTORY, glyph::HISTORY, "History", "Ctrl+H"),
         item(DOWNLOADS, glyph::DOWNLOAD, "Downloads", "Ctrl+J"),
         // The id of the Bookmarks section of the settings, which `command` opens.
-        item(SECTION + BOOKMARKS_SECTION as u16, glyph::PIN, "Bookmarks", ""),
-        item(ADD_SHORTCUT, glyph::PIN, "Bookmark this page", "Ctrl+D"),
+        item(SECTION + BOOKMARKS_SECTION as u16, glyph::STAR, "Bookmarks", ""),
+        item(ADD_SHORTCUT, glyph::STAR, "Bookmark this page", "Ctrl+D"),
         Line,
         item(ZOOM_IN, glyph::ZOOM_IN, "Zoom in", "Ctrl++"),
         item(ZOOM_OUT, glyph::ZOOM_OUT, "Zoom out", "Ctrl+-"),

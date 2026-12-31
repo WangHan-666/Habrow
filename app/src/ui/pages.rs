@@ -41,7 +41,7 @@ const SECTION_ICONS: [&str; SECTIONS.len()] = [
     glyph::LOCK,
     glyph::DOWNLOAD,
     glyph::HISTORY,
-    glyph::PIN,
+    glyph::STAR,
     glyph::GLOBE,
     glyph::KEYBOARD,
     glyph::INFO,

@@ -199,7 +199,8 @@ fn build(
     };
     let mut y = px(MARGIN) + text_height + if message.is_empty() { 0 } else { px(12) };
     let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
-    let mut outer = at(0, y + fields.len() as i32 * px(LABEL + EDIT + 12) + px(8 + BUTTON + MARGIN));
+    let bottom = y + fields.len() as i32 * px(LABEL + EDIT + 12) + px(8 + BUTTON + MARGIN);
+    let mut outer = RECT { left: 0, top: 0, right: inner + 2 * px(MARGIN), bottom };
     unsafe { AdjustWindowRectExForDpi(&mut outer, style, false, WINDOW_EX_STYLE::default(), dpi as u32) }
         .ok()?;
     let (width, height) = (outer.right - outer.left, outer.bottom - outer.top);
@@ -431,7 +432,7 @@ fn dark() -> bool {
     PAINT.with_borrow(|p| {
         let text = p.palette.text;
         let (red, green, blue) = ((text >> 16) & 255, (text >> 8) & 255, text & 255);
-        red * 299 + green * 587 + blue * 114 < 128 * 1000
+        red * 299 + green * 587 + blue * 114 > 128 * 1000
     })
 }
 
