@@ -521,7 +521,7 @@ function New-Data($name) {
     Set-Content "$env:HABROW_DATA_DIR/filters/easylist.txt" "[Adblock Plus 2.0]`n##.habrow-test-ad`n127.0.0.1##.habrow-site-box"
     Set-Content "$env:HABROW_DATA_DIR/filters/easyprivacy.txt" '[Adblock Plus 2.0]'
 }
-function Data($file) { [string](Get-Content "$env:HABROW_DATA_DIR/$file" -Raw -ErrorAction SilentlyContinue) }
+function Read-Data($file) { [string](Get-Content "$env:HABROW_DATA_DIR/$file" -Raw -ErrorAction SilentlyContinue) }
 function Section($name, [scriptblock]$what) {
     try { New-Data $name; & $what }
     catch { Check $false "$name stopped: $_ (line $($_.InvocationInfo.ScriptLineNumber))"; Capture "broken-$name" }
@@ -587,9 +587,9 @@ Section 'startup-pages' {
     Press-Named 'Startup'
     Press-Named 'Add a page'
     Fill "$base/page.html{ENTER}"
-    Check ((Data 'settings.txt') -like '*page.html*') 'a startup page can be added'
+    Check ((Read-Data 'settings.txt') -like '*page.html*') 'a startup page can be added'
     Press-Named '*Secret page*Remove'
-    Check ((Data 'settings.txt') -notlike '*secret.html*') 'a startup page can be removed'
+    Check ((Read-Data 'settings.txt') -notlike '*secret.html*') 'a startup page can be removed'
 }
 
 Section 'keys' {
@@ -635,49 +635,49 @@ Section 'history' {
     Check ((Named 'Today').Count -eq 1) 'history is grouped by day'
     Capture 'history-days'
     Press-Named 'Clear last hour'
-    $kept = Data 'history.txt'
+    $kept = Read-Data 'history.txt'
     Check ($kept -notlike '*page.html*' -and $kept -like '*earlier.example*' -and $kept -like '*old.example*') 'Clear last hour removes only the last hour'
     Press-Named 'Clear last 24 hours'
-    $kept = Data 'history.txt'
+    $kept = Read-Data 'history.txt'
     Check ($kept -notlike '*earlier.example*' -and $kept -like '*old.example*') 'Clear last 24 hours keeps older visits'
     Menu-On 'Old visit*' 'Delete from history'
-    Check ((Data 'history.txt') -notlike '*old.example*') 'one visit can be deleted'
+    Check ((Read-Data 'history.txt') -notlike '*old.example*') 'one visit can be deleted'
 }
 
 Section 'bookmarks' {
     Set-Content "$env:HABROW_DATA_DIR/shortcuts.txt" "$base/visit.html`tOld shortcut"
     Start-Browser
-    Check ((Data 'bookmarks.txt') -like '*Old shortcut*') 'old shortcuts move to the bookmarks bar'
+    Check ((Read-Data 'bookmarks.txt') -like '*Old shortcut*') 'old shortcuts move to the bookmarks bar'
     Check ((Named 'Old shortcut').Count -eq 1) 'the new tab page shows the bar'
     Go "$base/secret.html"
     Keys '^d'
     Check ((Own-Dialog) -ne [IntPtr]::Zero) 'Ctrl+D asks for a name'
     Fill '{ENTER}'
-    Check ((Data 'bookmarks.txt') -like '*secret.html*') 'Ctrl+D saves the bookmark'
+    Check ((Read-Data 'bookmarks.txt') -like '*secret.html*') 'Ctrl+D saves the bookmark'
     Go 'habrow://bookmarks'
     Press-Named 'Bookmarks bar*'
     Press-Named 'New folder'
     Fill 'Work{ENTER}'
-    Check ((Data 'bookmarks.txt') -like '*Work*') 'a folder can be made'
+    Check ((Read-Data 'bookmarks.txt') -like '*Work*') 'a folder can be made'
     Press-Named 'Add bookmark'
     Fill 'Added{TAB}https://added.example/{ENTER}'
-    Check ((Data 'bookmarks.txt') -like '*added.example*') 'a bookmark can be added to it'
+    Check ((Read-Data 'bookmarks.txt') -like '*added.example*') 'a bookmark can be added to it'
     Capture 'bookmarks-folder'
     Menu-On 'Added*' "Edit$([char]0x2026)"
     Fill 'Renamed{ENTER}'
-    Check ((Data 'bookmarks.txt') -like '*Renamed*') 'a bookmark can be edited'
+    Check ((Read-Data 'bookmarks.txt') -like '*Renamed*') 'a bookmark can be edited'
     $html = Join-Path $env:RUNNER_TEMP 'exported.html'
     Remove-Item $html -ErrorAction SilentlyContinue
     Press-Named 'Export to HTML file'
     Fill "$html{ENTER}"
     Check ([string](Get-Content $html -Raw -ErrorAction SilentlyContinue) -like '*added.example*') 'bookmarks are exported'
     Menu-On 'Renamed*' 'Delete'
-    Check ((Data 'bookmarks.txt') -notlike '*added.example*') 'a bookmark can be deleted'
+    Check ((Read-Data 'bookmarks.txt') -notlike '*added.example*') 'a bookmark can be deleted'
     Press-Named 'Import from HTML file'
     Fill "$html{ENTER}"
     Check ((Own-Dialog) -ne [IntPtr]::Zero) 'an import reports what it added'
     Fill '{ENTER}'
-    Check ((Data 'bookmarks.txt') -like '*added.example*') 'bookmarks are imported'
+    Check ((Read-Data 'bookmarks.txt') -like '*added.example*') 'bookmarks are imported'
 }
 
 Section 'adblock' {
@@ -697,21 +697,21 @@ Section 'adblock' {
     Check ((Named 'hidden hidden hidden').Count -eq 1) 'resuming hides them again'
     Press-Named 'Turn off for this site'
     Start-Sleep -Seconds 5
-    Check ((Data 'allow.txt') -like '*127.0.0.1*' -and (Named 'shown shown shown').Count -eq 1) 'blocking can be turned off for a site'
+    Check ((Read-Data 'allow.txt') -like '*127.0.0.1*' -and (Named 'shown shown shown').Count -eq 1) 'blocking can be turned off for a site'
     Press-Named 'Turn on for this site'
     Start-Sleep -Seconds 5
-    Check ((Data 'allow.txt') -notlike '*127.0.0.1*' -and (Named 'hidden hidden hidden').Count -eq 1) 'and on again'
+    Check ((Read-Data 'allow.txt') -notlike '*127.0.0.1*' -and (Named 'hidden hidden hidden').Count -eq 1) 'and on again'
     Scroll-Page -6
     Press-Named 'EasyList*'
-    Check ((Data 'filters/lists.txt') -like '*easylist=off*') 'a list can be switched off'
+    Check ((Read-Data 'filters/lists.txt') -like '*easylist=off*') 'a list can be switched off'
     Press-Named 'EasyList*'
-    Check ((Data 'filters/lists.txt') -like '*easylist=on*') 'and on again'
+    Check ((Read-Data 'filters/lists.txt') -like '*easylist=on*') 'and on again'
     Scroll-Page 6
     Press-Named 'Remove custom rules'
     $dialog = Dialog 'Remove custom rules'
     Check ($dialog -ne [IntPtr]::Zero) 'removing custom rules asks first'
     if ($dialog -ne [IntPtr]::Zero) { Answer $dialog 6 }
-    Check ((Data 'filters/custom.txt') -notmatch '(?m)^##\.keep') 'custom rules are removed'
+    Check ((Read-Data 'filters/custom.txt') -notmatch '(?m)^##\.keep') 'custom rules are removed'
     Go "$base/cosmetic.html"
     Start-Sleep -Seconds 3
     Check ((Title $script:p) -eq 'hidden hidden shown - Habrow') "the removed rule no longer hides ($(Title $script:p))"
@@ -719,7 +719,7 @@ Section 'adblock' {
     Start-Sleep -Seconds 4
     Check ((Title $script:p) -eq 'late hidden - Habrow') "an element added later is hidden ($(Title $script:p))"
     Close-Browser
-    $log = Data 'log.txt'
+    $log = Read-Data 'log.txt'
     Check ($log -like "*`tstarted*") 'the log records the start'
     Check ($log -and $log -notmatch '127\.0\.0\.1|cosmetic|live\.html|late hidden') 'the log holds no address or title'
 }
