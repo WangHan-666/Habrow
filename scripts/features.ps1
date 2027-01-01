@@ -570,7 +570,7 @@ Section 'session' {
     Close-Browser
     Start-Browser
     Check ((Named 'Test page').Count -eq 1 -and (Named 'Secret page').Count -eq 1) 'closed tabs are put back'
-    Check ((Named 'Close tab').Count -eq 1) 'a pinned tab comes back pinned'
+    Check ((Named 'Test page').Count -eq 1 -and (Named 'Close tab').Count -eq 1) 'a pinned tab comes back pinned'
     Check ((Title $script:p) -eq 'Secret page - Habrow') "the tab that was in front is in front ($(Title $script:p))"
     Start-Sleep -Seconds 3
     Stop-Process -Id $script:p.Id
@@ -614,11 +614,18 @@ Section 'keys' {
     Check ((Named 'Zoom *Reset').Count -eq 1) 'Ctrl+plus zooms'
     Keys '^0'
     Check ((Named 'Zoom *Reset').Count -eq 0) 'Ctrl+0 resets the zoom'
+    # F11 covers the screen, taskbar included, and keeps the toolbar.
+    function Covers-Screen {
+        $r = New-Object U+RECT
+        [U]::GetWindowRect($script:window, [ref]$r) | Out-Null
+        $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+        $r.Left -eq $b.Left -and $r.Top -eq $b.Top -and $r.Right -eq $b.Right -and $r.Bottom -eq $b.Bottom
+    }
     Keys '{F11}'
-    Check ((Named 'Reload').Count -eq 0) 'F11 hides the toolbar'
+    Check (Covers-Screen) 'F11 fills the screen'
     Capture 'fullscreen'
     Keys '{F11}'
-    Check ((Named 'Reload').Count -eq 1) 'F11 again brings it back'
+    Check (-not (Covers-Screen)) 'F11 again leaves full screen'
     Keys '^+{DELETE}'
     $dialog = Dialog 'Clear cookies and cache'
     Check ($dialog -ne [IntPtr]::Zero) 'Ctrl+Shift+Delete asks to clear'

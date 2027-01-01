@@ -13,8 +13,8 @@ use browser_core::{
     settings::{self, MAX_STARTUP_PAGES, Startup},
 };
 use windows::Win32::{
-    Foundation::CloseHandle,
-    System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
+    Foundation::{CloseHandle, STILL_ACTIVE},
+    System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
 };
 
 use super::*;
@@ -59,13 +59,20 @@ fn pid_of(entry: &std::fs::DirEntry) -> Option<u32> {
 
 /// Whether a process with this number runs. Numbers are used again once their process is
 /// gone, so a session file whose number is in use again waits until that process ends.
+///
+/// A process that has ended can still be opened for as long as any program holds a handle
+/// to it, such as the one that started it, so its exit code is asked for as well.
 fn alive(pid: u32) -> bool {
-    // SAFETY: a handle to a process given by number, for a query only, closed at once.
+    // SAFETY: a handle to a process given by number, for a query only, closed at once. The
+    // exit code is written to a local that outlives the call.
     unsafe {
         let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return false };
+        let mut code = 0;
+        let asked = GetExitCodeProcess(process, &mut code);
         let _ = CloseHandle(process);
+        // Without an answer it is taken to run, so that its file is left alone.
+        asked.is_err() || code == STILL_ACTIVE.0 as u32
     }
-    true
 }
 
 /// Asks for a page to open at start and saves it. The dialog runs a message loop of its
