@@ -162,7 +162,7 @@ pub fn set_fullscreen(tab: u64, on: bool) {
     if let Some(window) = with(|app| app.window) {
         sync_fullscreen(window);
     }
-    with(App::layout);
+    with(|app| app.layout());
 }
 
 /// Makes the window fill the screen while the page in front asks for that, and brings it
