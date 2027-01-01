@@ -110,6 +110,8 @@ const TAB_LEFT: u16 = 209;
 const TAB_RIGHT: u16 = 210;
 const HARD_RELOAD: u16 = 212;
 const FULLSCREEN: u16 = 213;
+/// Posted when another tab comes to the front, see `media::sync_fullscreen`.
+const SYNC_FULLSCREEN: u16 = 216;
 const REOPEN_TAB: u16 = 214;
 
 const TAB_RELOAD: u16 = 160;

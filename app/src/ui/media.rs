@@ -24,6 +24,8 @@ thread_local! {
     static TABS: RefCell<HashMap<u64, State>> = RefCell::new(HashMap::new());
     /// Set once the web engine died, so that the user is asked about it once.
     static ENGINE_DEAD: Cell<bool> = const { Cell::new(false) };
+    /// Set while the window fills the screen because a page asked for it.
+    static FOR_PAGE: Cell<bool> = const { Cell::new(false) };
 }
 
 /// The renderer of the page in tab `tab` died. The page is loaded again as long as that
@@ -157,25 +159,32 @@ pub fn set_fullscreen(tab: u64, on: bool) {
             state.fullscreen = false;
         }
     });
-    with(|app| {
-        app.layout();
-        // The page covers the toolbar from now on. A later `layout` puts it back unless
-        // it asks `is_fullscreen`.
-        let shown = app.tabs.get(app.active).is_some_and(|t| t.id == tab);
-        if on
-            && shown
-            && let Some(controller) = app.tabs.get(app.active).and_then(|t| t.controller.as_ref())
-        {
-            let mut area = RECT::default();
-            if unsafe { GetClientRect(app.window, &mut area) }.is_ok() {
-                let _ = unsafe { controller.SetBounds(area) };
-            }
-        }
-    });
+    if let Some(window) = with(|app| app.window) {
+        sync_fullscreen(window);
+    }
+    with(App::layout);
 }
 
-/// Whether the page in tab `tab` fills the window. `App::layout` then starts the page at
-/// the top of the window instead of under the toolbar.
+/// Makes the window fill the screen while the page in front asks for that, and brings it
+/// back afterwards. A window the user had put in full screen with F11 stays as it is. Moving
+/// the window sends it messages, so this runs while the state is not borrowed.
+pub(super) fn sync_fullscreen(window: HWND) {
+    let shown = with(|app| app.tabs.get(app.active).map(|t| t.id)).flatten();
+    let wanted = shown.is_some_and(is_fullscreen);
+    // SAFETY: reads the style of our own window.
+    let style = unsafe { GetWindowLongPtrW(window, GWL_STYLE) } as u32;
+    // Full screen is the window without its frame, see `toggle_fullscreen`.
+    let filling = style & WS_OVERLAPPEDWINDOW.0 == 0;
+    if wanted && !filling {
+        FOR_PAGE.set(true);
+        window::toggle_fullscreen(window);
+    } else if !wanted && FOR_PAGE.replace(false) && filling {
+        window::toggle_fullscreen(window);
+    }
+}
+
+/// Whether the page in tab `tab` fills the window. `App::layout` then shows the page and
+/// nothing else.
 pub fn is_fullscreen(tab: u64) -> bool {
     TABS.with_borrow(|tabs| tabs.get(&tab).is_some_and(|s| s.fullscreen))
 }

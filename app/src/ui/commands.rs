@@ -385,6 +385,7 @@ pub(super) fn run_command(window: HWND, id: u16, control: HWND) {
         // A dialog: it must not open while the window's state is borrowed.
         session::STARTUP_ADD => session::add_startup_page(window),
         FULLSCREEN => window::toggle_fullscreen(window),
+        SYNC_FULLSCREEN => media::sync_fullscreen(window),
         // The keyboard alternative to dragging a tab out.
         TAB_DETACH => {
             let mut at = below(control);

@@ -44,6 +44,32 @@ impl App {
             let _ = unsafe { MoveWindow(control, x, y, w.max(0), h.max(0), true) };
         };
 
+        // A page that fills the window is all that shows: the controls would lie over it.
+        let full = self.tabs.get(self.active).is_some_and(|t| media::is_fullscreen(t.id));
+        let show = |control: HWND, shown: bool| {
+            let _ = unsafe { ShowWindow(control, if shown { SW_SHOW } else { SW_HIDE }) };
+        };
+        let bar_controls = [self.new_tab, self.address, self.shield, self.downloads, self.menu];
+        for &control in self.captions.iter().chain(&self.tools).chain(&bar_controls) {
+            show(control, !full);
+        }
+        for tab in &self.tabs {
+            show(tab.button, !full);
+            show(tab.close, !full);
+        }
+        if full {
+            for &control in self.tiles.iter().chain([&self.add_tile, &self.search, &self.zoom_chip]) {
+                show(control, false);
+            }
+            for &(control, _) in &self.page_controls {
+                show(control, false);
+            }
+            if let Some(controller) = self.tabs.get(self.active).and_then(|t| t.controller.as_ref()) {
+                let _ = unsafe { controller.SetBounds(area) };
+            }
+            return;
+        }
+
         let caption = px(CAPTION_WIDTH);
         for (i, button) in self.captions.iter().enumerate() {
             place(*button, width - caption * (3 - i as i32), 0, caption, px(32));
@@ -178,8 +204,6 @@ impl App {
         if let Some(tab) = self.tabs.get(self.active)
             && let Some(controller) = tab.controller.as_ref()
         {
-            // A page that fills the window covers the toolbar.
-            let top = if media::is_fullscreen(tab.id) { 0 } else { top };
             let _ = unsafe { controller.SetBounds(RECT { left: 0, top, right: width, bottom: height }) };
         }
         self.invalidate();

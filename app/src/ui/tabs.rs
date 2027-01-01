@@ -173,6 +173,12 @@ impl App {
         self.ensure_view();
         self.refresh();
         self.focus_page();
+        // Posted: the window may have to change size, which needs the state to be free.
+        // SAFETY: a message to our own window, which lives as long as the state.
+        unsafe {
+            let command = WPARAM(SYNC_FULLSCREEN as usize);
+            let _ = PostMessageW(Some(self.window), WM_COMMAND, command, LPARAM(0));
+        }
     }
 
     /// The web tab the settings speak of: the one in front, or while the settings are in

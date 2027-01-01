@@ -506,6 +506,7 @@ foreach ($case in @(@('unreachable', 'https://127.0.0.1:1/dns-query'), @('cloudf
 Remove-Item Env:HABROW_DNS_TEMPLATE
 
 # Each part below has a data folder of its own, and one that breaks does not stop the rest.
+Set-Content "$site/video.html" '<title>Video</title><button style="position:fixed;inset:0;width:100%;height:100%;background:#123" onclick="document.documentElement.requestFullscreen()">Play</button>'
 $server = Start-Process python -ArgumentList '-m', 'http.server', '8765', '--bind', '127.0.0.1', '--directory', $site -PassThru
 $base = 'http://127.0.0.1:8765'
 function New-Data($name) {
@@ -619,6 +620,20 @@ Section 'keys' {
     Capture 'fullscreen'
     Keys '{F11}'
     Check (-not (Covers-Screen)) 'F11 again leaves full screen'
+    # Full screen asked for by a page, as a video player does.
+    Go "$base/video.html"
+    Click 500 400
+    Start-Sleep -Seconds 2
+    Check (Covers-Screen) 'a page in full screen fills the screen'
+    Check ((Named 'Reload').Count -eq 0 -and (Named 'Close').Count -eq 0 -and (Named 'New tab').Count -eq 0) 'and nothing else shows'
+    Capture 'page-fullscreen'
+    Keys '{ESC}'
+    Check (-not (Covers-Screen) -and (Named 'Reload').Count -eq 1) 'Escape brings the window back'
+    Click 500 400
+    Start-Sleep -Seconds 2
+    Keys '^t'
+    Check (-not (Covers-Screen) -and (Named 'Reload').Count -eq 1) 'a new tab leaves the full screen'
+    Keys '^w'
     Keys '^+{DELETE}'
     $dialog = Dialog 'Clear cookies and cache'
     Check ($dialog -ne [IntPtr]::Zero) 'Ctrl+Shift+Delete asks to clear'

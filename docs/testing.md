@@ -22,7 +22,6 @@ No script exercises the following, so nothing says they work:
   per site, a request refused in a tab that is not shown, and the Site permissions page.
 - Crash recovery: the reload after a page's renderer stops, the "Page crashed" dialog, and the
   restart after the web engine stopped.
-- Full screen asked for by a page. F11 is checked.
 - Bookmarks: moving between the bar and "Other bookmarks", "Open in new tab", removing a tile,
   renaming and deleting folders, and searching.
 - "Edit custom rules", which opens the file in another program.
@@ -141,6 +140,7 @@ It checks:
 - Session restore, also after the process was killed, and the Startup page.
 - Keys: Ctrl+W, Ctrl+Shift+T, Ctrl+Shift+PageDown, Ctrl+M, Ctrl+plus, Ctrl+0, F11 and
   Ctrl+Shift+Delete.
+- A page in full screen fills the screen with nothing over it, and Escape or a new tab ends that.
 - History by day, "Clear last hour", "Clear last 24 hours" and deleting one visit.
 - Bookmarks: the move from the old shortcuts, Ctrl+D, a new folder, adding, editing, deleting,
   export and import.
