@@ -139,10 +139,9 @@ The same list is on the Keyboard shortcuts page of the settings (`habrow://setti
 
 ## Status and limitations
 
-Habrow is at version 0.2.0. The `app` crate, which is everything that needs Windows, has been
-type-checked and linted for the Windows target on a Linux machine. Nothing in it has been run
-on Windows in the work that produced this version. [docs/testing.md](docs/testing.md) says
-what was tested, how, and what the first run on Windows still has to show.
+Habrow is at version 0.2.0. It is built and tested on Windows in CI. Some parts, permission
+prompts and crash recovery among them, are not exercised by any test;
+[docs/testing.md](docs/testing.md) lists them.
 
 Known limitations:
 

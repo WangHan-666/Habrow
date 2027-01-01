@@ -13,39 +13,23 @@ WebView2, and a call that compiles can still do the wrong thing when it runs.
 
 ## Status of version 0.2.0
 
-**Layers 1 and 2 have been run and pass. Layer 3 has not been run at all.** Everything in the
-`app` crate has been type-checked and linted for the Windows target on a Linux machine
-(rustc 1.101.0) and nothing more. No part of `app` has been run on Windows in the work that
-produced this version, and no window of it has been opened.
+All three layers pass. Layer 3 runs in CI on `windows-latest` at every push, and a check that
+fails in `features.ps1` fails the run.
 
-That means the first run of the Windows job in CI is a real verification step, not a formality.
-It is the first time these features run at all:
+No script exercises the following, so nothing says they work:
 
 - Permission prompts: every kind, the three buttons, which button Enter presses, answers saved
-  per site, a request refused in a tab that is not shown, and the Site permissions page. No
-  script exercises them.
+  per site, a request refused in a tab that is not shown, and the Site permissions page.
 - Crash recovery: the reload after a page's renderer stops, the "Page crashed" dialog, and the
-  restart after the web engine stopped. No script exercises it.
-- Full screen, by F11 and by a page. No script exercises it.
-- Session restore and the Startup page: continuing, specific pages, adding and removing a page.
-  No script exercises them.
-- The bookmark manager: Ctrl+D, folders, editing, importing and exporting, the tiles on the new
-  tab page, and the move of the old shortcuts to the bar. No script checks any of it.
-- History by day, "Clear last hour", "Clear last 24 hours" and deleting one visit. The feature
-  script checks only that the history lists a page and that a search with no result says so.
-- The Ad blocker page: the switches of the lists, editing and removing custom rules, and pausing
-  blocking on a site. No script exercises them.
-- Live cosmetic filtering: elements that a page adds after it has loaded. The feature script
-  checks hiding at load only.
-- The log file. No script reads it.
-- Shortcuts no script sends: Ctrl+Shift+T, Ctrl+M, Ctrl+Shift+PageDown, Ctrl+Shift+Delete,
-  Ctrl+0, Ctrl+F5 and F11.
-- The integration test `app/tests/blocking.rs` and the three scripts themselves, which have not
-  been run at all in this work.
+  restart after the web engine stopped.
+- Full screen asked for by a page. F11 is checked.
+- Bookmarks: moving between the bar and "Other bookmarks", "Open in new tab", removing a tile,
+  renaming and deleting folders, and searching.
+- "Edit custom rules", which opens the file in another program.
+- Ctrl+F5.
 
-What the feature script does check is listed under [Layer 3](#layer-3-windows). A pass of that
-list on the first Windows run says those parts work; it says nothing about the list above. When
-something above has been run by hand on Windows and found to work, move it to the list below.
+When something above has been run by hand on Windows and found to work, or a script checks it,
+take it off this list.
 
 ## Layer 1: core tests
 
@@ -129,7 +113,8 @@ paused tab still uses more than 5 percent of one core.
 
 **`scripts/features.ps1`** drives the release build the way a person would, against a local web
 server: keys, mouse clicks and window messages. It writes a line `FEATURE ok` or `FEATURE FAIL` for
-each check and captures screenshots into `screenshots\`. It checks:
+each check, fails at the end if any check failed, and captures screenshots into `screenshots\`.
+It checks:
 
 - The text box menu (Cut, Paste, Select all), the address bar (a click selects all, a click on the
   page cancels typing), and tooltips.
@@ -153,6 +138,15 @@ each check and captures screenshots into `screenshots\`. It checks:
 - "Clear cookies and cache": it asks first, "No" keeps the data, "Yes" removes it, and the history
   stays.
 - Secure DNS: an unreachable server means a page does not load; a real one means it does.
+- Session restore, also after the process was killed, and the Startup page.
+- Keys: Ctrl+W, Ctrl+Shift+T, Ctrl+Shift+PageDown, Ctrl+M, Ctrl+plus, Ctrl+0, F11 and
+  Ctrl+Shift+Delete.
+- History by day, "Clear last hour", "Clear last 24 hours" and deleting one visit.
+- Bookmarks: the move from the old shortcuts, Ctrl+D, a new folder, adding, editing, deleting,
+  export and import.
+- The Ad blocker page: pausing and turning off blocking for a site, switching a list, and removing
+  custom rules. Elements added after a page has loaded are hidden.
+- The log records the start and holds no address or title.
 
 The script downloads two files into your Downloads folder (`habrow-data.bin` and
 `habrow-setup.exe`) and leaves them there. It starts and stops the browser several times, so do
