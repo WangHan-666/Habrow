@@ -164,9 +164,9 @@ impl App {
         rows
     }
 
-    /// The active tab's site, if it is a web page: whether it is protected, and what can be done.
+    /// The site of the tab the page was opened from, if it is a web page: whether it is protected, and what can be done.
     fn site_rows(&self) -> Vec<(u16, String, Row, usize)> {
-        let Some(tab) = self.tabs.get(self.active).filter(|t| !t.settings) else { return Vec::new() };
+        let Some(tab) = self.site_tab().and_then(|i| self.tabs.get(i)) else { return Vec::new() };
         let url = tab.page.borrow().url.clone();
         let Some(host) = site_host(&url) else { return Vec::new() };
         let state = BLOCKER.with_borrow(|b| b.as_ref().map(|b| (b.site_allowed(&url), b.site_paused(&url))));
@@ -195,7 +195,9 @@ impl App {
             // off for good exactly the way it always was. Called directly: a command posted
             // from inside the state would be dropped.
             ADBLOCK_FORGET_SITE => {
-                self.toggle_site();
+                if let Some(index) = self.site_tab() {
+                    self.toggle_site(index);
+                }
                 return;
             }
             // Asked for outside the window's state, in `confirm_clear_rules`.
@@ -246,9 +248,10 @@ impl App {
         self.rebuild();
     }
 
-    /// Pauses blocking on the active tab's site until the engine is next loaded, or resumes it.
+    /// Pauses blocking on that tab's site until the engine is next loaded, or resumes it.
     fn toggle_pause(&mut self) {
-        let Some(tab) = self.tabs.get(self.active).filter(|t| !t.settings) else { return };
+        let Some(index) = self.site_tab() else { return };
+        let Some(tab) = self.tabs.get(index) else { return };
         let url = tab.page.borrow().url.clone();
         let Some(host) = site_host(&url) else { return };
         BLOCKER.with_borrow_mut(|b| {
@@ -261,11 +264,7 @@ impl App {
             }
         });
         // The page has to show its elements, or hide them, according to the new state.
-        if let Some(tab) = self.tabs.get(self.active).filter(|t| t.view.is_some()) {
-            crate::web::ours(&tab.page);
-            // SAFETY: a call on the view this tab owns, which outlives the call.
-            let _ = unsafe { tab.view.as_ref().map(|view| view.Reload()) };
-        }
+        self.reload_tab(index);
     }
 
     /// Empties the custom rules. The user agreed in `confirm_clear_rules`.

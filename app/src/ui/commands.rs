@@ -48,8 +48,9 @@ pub(super) fn key_hint(id: u16) -> &'static str {
 }
 
 impl App {
-    pub(super) fn toggle_site(&mut self) {
-        let Some(tab) = self.tabs.get(self.active) else { return };
+    /// Turns blocking off for good, or on again, for the site of the tab number `index`.
+    pub(super) fn toggle_site(&mut self, index: usize) {
+        let Some(tab) = self.tabs.get(index) else { return };
         let url = tab.page.borrow().url.clone();
         let Some(host) = browser_core::adblock::site_host(&url) else { return };
         let changed = BLOCKER.with_borrow_mut(|b| {
@@ -70,8 +71,17 @@ impl App {
             self.save_allowlist(&host);
             // The settings page shows what the site's state is.
             self.sync_settings();
-            self.command(RELOAD, HWND::default());
+            self.reload_tab(index);
         }
+    }
+
+    /// Loads the tab's page again, also when the tab is not the one in front.
+    pub(super) fn reload_tab(&self, index: usize) {
+        let Some(tab) = self.tabs.get(index) else { return };
+        let Some(view) = &tab.view else { return };
+        web::ours(&tab.page);
+        // SAFETY: a call on the view this tab owns, which outlives the call.
+        let _ = unsafe { view.Reload() };
     }
 
     /// One host per line. Small and written only on a click.
@@ -212,7 +222,7 @@ impl App {
             TAB_LEFT | TAB_RIGHT => self.step_tab(command == TAB_RIGHT),
             NEXT_TAB => self.activate((self.active + 1) % self.tabs.len()),
             PREVIOUS_TAB => self.activate((self.active + self.tabs.len() - 1) % self.tabs.len()),
-            SHIELD => self.toggle_site(),
+            SHIELD => self.toggle_site(self.active),
             id if (adblock::ADBLOCK_LIST..=adblock::ADBLOCK_FORGET_SITE).contains(&id) => {
                 self.adblock_action(id, self.row_key(control).unwrap_or(0));
             }

@@ -146,12 +146,19 @@ impl App {
             return;
         }
         let next = if self.active > index { self.active - 1 } else { self.active };
-        self.activate(next.min(self.tabs.len() - 1));
+        let next = next.min(self.tabs.len() - 1);
+        // The old number may now be another tab's, which was never in front.
+        self.active = next;
+        self.activate(next);
     }
 
     pub(super) fn activate(&mut self, index: usize) {
         self.close_download_popups();
         suggest::close();
+        // Noted on the way out, so that the settings know which page they were opened from.
+        if let Some(tab) = self.tabs.get(self.active).filter(|t| !t.settings) {
+            self.last_web = tab.id;
+        }
         self.active = index;
         for (i, tab) in self.tabs.iter().enumerate() {
             if let Some(controller) = &tab.controller {
@@ -166,6 +173,16 @@ impl App {
         self.ensure_view();
         self.refresh();
         self.focus_page();
+    }
+
+    /// The web tab the settings speak of: the one in front, or while the settings are in
+    /// front, the one that was there before them, if it is still open.
+    pub(super) fn site_tab(&self) -> Option<usize> {
+        let active = self.tabs.get(self.active)?;
+        if !active.settings {
+            return Some(self.active);
+        }
+        self.tabs.iter().position(|t| t.id == self.last_web && !t.settings)
     }
 
     /// Creates the active tab's WebView2 once it has something to show.

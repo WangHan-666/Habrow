@@ -52,7 +52,9 @@ function Capture($name) {
     $bmp.Save("screenshots/$name.png")
 }
 function Start-Browser($url) {
-    $script:p = Start-Process 'target/release/habrow.exe' -ArgumentList $url -PassThru
+    $options = @{ FilePath = 'target/release/habrow.exe'; PassThru = $true }
+    if ($url) { $options.ArgumentList = $url }
+    $script:p = Start-Process @options
     Start-Sleep -Seconds 10
     $script:p.Refresh()
     $script:window = $script:p.MainWindowHandle
@@ -82,6 +84,12 @@ Set-Content "$site/secret.html" '<title>Secret page</title>'
 foreach ($name in 'habrow-data.bin', 'habrow-setup.exe') {
     [IO.File]::WriteAllBytes("$site/$name", (New-Object byte[] 3000000))
 }
+Set-Content "$site/live.html" @'
+<div id="box"></div><script>
+setTimeout(() => document.getElementById('box').innerHTML = '<div class="habrow-test-ad">late ad</div>', 1500)
+setTimeout(() => document.title = 'late ' + (getComputedStyle(document.querySelector('.habrow-test-ad')).display === 'none' ? 'hidden' : 'shown'), 5000)
+</script>
+'@
 $server = Start-Process python -ArgumentList '-m', 'http.server', '8765', '--bind', '127.0.0.1', '--directory', $site -PassThru
 $env:HABROW_DATA_DIR = Join-Path $env:RUNNER_TEMP 'habrow-features'
 $downloads = Join-Path $env:USERPROFILE 'Downloads'
@@ -503,4 +511,217 @@ foreach ($case in @(@('unreachable', 'https://127.0.0.1:1/dns-query'), @('cloudf
     Start-Sleep -Seconds 3
 }
 Remove-Item Env:HABROW_DNS_TEMPLATE
-if ($failures) { Write-Output "FEATURE failures: $($failures -join '; ')" }
+
+# Each part below has a data folder of its own, and one that breaks does not stop the rest.
+$server = Start-Process python -ArgumentList '-m', 'http.server', '8765', '--bind', '127.0.0.1', '--directory', $site -PassThru
+$base = 'http://127.0.0.1:8765'
+function New-Data($name) {
+    $env:HABROW_DATA_DIR = Join-Path $env:RUNNER_TEMP "habrow-$name"
+    New-Item -ItemType Directory -Force "$env:HABROW_DATA_DIR/filters" | Out-Null
+    Set-Content "$env:HABROW_DATA_DIR/filters/easylist.txt" "[Adblock Plus 2.0]`n##.habrow-test-ad`n127.0.0.1##.habrow-site-box"
+    Set-Content "$env:HABROW_DATA_DIR/filters/easyprivacy.txt" '[Adblock Plus 2.0]'
+}
+function Data($file) { [string](Get-Content "$env:HABROW_DATA_DIR/$file" -Raw -ErrorAction SilentlyContinue) }
+function Section($name, [scriptblock]$what) {
+    try { New-Data $name; & $what }
+    catch { Check $false "$name stopped: $_ (line $($_.InvocationInfo.ScriptLineNumber))"; Capture "broken-$name" }
+    finally {
+        Get-Process habrow -ErrorAction SilentlyContinue | Stop-Process -Force
+        Start-Sleep -Seconds 3
+    }
+}
+function Close-Browser {
+    [U]::PostMessage($script:window, 0x10, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
+    $script:p.WaitForExit(10000) | Out-Null
+    Start-Sleep -Seconds 2
+}
+function Press-Named($pattern) {
+    $found = @(Named $pattern)
+    if (-not $found) { Check $false "'$pattern' is there to press"; return }
+    Press $found[0].Handle
+}
+function Menu-On($pattern, $entry) {
+    $found = @(Named $pattern)
+    if (-not $found) { Check $false "'$pattern' is there to right-click"; return }
+    RightClick $found[0].Handle
+    Choose $entry
+}
+function Own-Dialog { [U]::FindWindowEx([IntPtr]::Zero, [IntPtr]::Zero, 'HabrowDialog', [NullString]::Value) }
+# Types into the dialog that is open. It ignores input for a moment after it appears.
+function Fill($keys) { Start-Sleep -Seconds 1; [System.Windows.Forms.SendKeys]::SendWait($keys); Start-Sleep -Seconds 3 }
+function Open-Settings { Press-Named 'Settings and more'; Choose 'Settings' }
+# Rows past the bottom of a long page are only made once scrolled to.
+function Scroll-Page($notches) {
+    [U]::SetForegroundWindow($script:window) | Out-Null
+    [U]::SetCursorPos(600, 400) | Out-Null
+    foreach ($i in 1..[Math]::Abs($notches)) {
+        [U]::mouse_event(0x800, 0, 0, -120 * [Math]::Sign($notches), [IntPtr]::Zero)
+        Start-Sleep -Milliseconds 300
+    }
+    Start-Sleep -Seconds 1
+}
+
+Section 'session' {
+    Set-Content "$env:HABROW_DATA_DIR/settings.txt" 'startup=continue'
+    Start-Browser "$base/page.html"
+    Keys '^t'
+    Go "$base/secret.html"
+    Menu-On 'Test page' 'Pin tab'
+    Close-Browser
+    Start-Browser
+    Check ((Named 'Test page').Count -eq 1 -and (Named 'Secret page').Count -eq 1) 'closed tabs are put back'
+    Check ((Named 'Close tab').Count -eq 1) 'a pinned tab comes back pinned'
+    Check ((Title $script:p) -eq 'Secret page - Habrow') "the tab that was in front is in front ($(Title $script:p))"
+    Start-Sleep -Seconds 3
+    Stop-Process -Id $script:p.Id
+    Start-Sleep -Seconds 3
+    Start-Browser
+    Check ((Named 'Test page').Count -eq 1 -and (Named 'Secret page').Count -eq 1) 'tabs are put back after the process was killed'
+}
+
+Section 'startup-pages' {
+    Set-Content "$env:HABROW_DATA_DIR/settings.txt" "startup=pages`nstartup_pages=$base/secret.html"
+    Start-Browser
+    Check ((Title $script:p) -eq 'Secret page - Habrow') "a startup page opens ($(Title $script:p))"
+    Open-Settings
+    Press-Named 'Startup'
+    Press-Named 'Add a page'
+    Fill "$base/page.html{ENTER}"
+    Check ((Data 'settings.txt') -like '*page.html*') 'a startup page can be added'
+    Press-Named '*Secret page*Remove'
+    Check ((Data 'settings.txt') -notlike '*secret.html*') 'a startup page can be removed'
+}
+
+Section 'keys' {
+    Start-Browser "$base/page.html"
+    Keys '^t'
+    Go "$base/secret.html"
+    Keys '^w'
+    Check ((Named 'Secret page').Count -eq 0) 'Ctrl+W closes the tab'
+    Keys '^+t'
+    Check ((Named 'Secret page').Count -eq 1) 'Ctrl+Shift+T reopens it'
+    Keys '^+{PGUP}'
+    Keys '^+{PGDN}'
+    $a = New-Object U+RECT; $b = New-Object U+RECT
+    [U]::GetWindowRect((Named 'Test page')[0].Handle, [ref]$a) | Out-Null
+    [U]::GetWindowRect((Named 'Secret page')[0].Handle, [ref]$b) | Out-Null
+    Check ($a.Left -lt $b.Left) 'Ctrl+Shift+PageDown moves the tab right again'
+    Keys '^m'
+    RightClick (Named 'Secret page')[0].Handle
+    Check (@(Buttons (Menu) | Where-Object Text -eq 'Unmute tab').Count -eq 1) 'Ctrl+M mutes'
+    Keys '{ESC}'
+    Keys '^{ADD}'
+    Check ((Named 'Zoom *Reset').Count -eq 1) 'Ctrl+plus zooms'
+    Keys '^0'
+    Check ((Named 'Zoom *Reset').Count -eq 0) 'Ctrl+0 resets the zoom'
+    Keys '{F11}'
+    Check ((Named 'Reload').Count -eq 0) 'F11 hides the toolbar'
+    Capture 'fullscreen'
+    Keys '{F11}'
+    Check ((Named 'Reload').Count -eq 1) 'F11 again brings it back'
+    Keys '^+{DELETE}'
+    $dialog = Dialog 'Clear cookies and cache'
+    Check ($dialog -ne [IntPtr]::Zero) 'Ctrl+Shift+Delete asks to clear'
+    if ($dialog -ne [IntPtr]::Zero) { Answer $dialog 7 }
+}
+
+Section 'history' {
+    $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+    Set-Content "$env:HABROW_DATA_DIR/history.txt" @(
+        "$($now - 259200)`thttp://old.example/`tOld visit",
+        "$($now - 7200)`thttp://earlier.example/`tEarlier visit")
+    Start-Browser "$base/page.html"
+    Keys '^h'
+    Check ((Named 'Today').Count -eq 1) 'history is grouped by day'
+    Capture 'history-days'
+    Press-Named 'Clear last hour'
+    $kept = Data 'history.txt'
+    Check ($kept -notlike '*page.html*' -and $kept -like '*earlier.example*' -and $kept -like '*old.example*') 'Clear last hour removes only the last hour'
+    Press-Named 'Clear last 24 hours'
+    $kept = Data 'history.txt'
+    Check ($kept -notlike '*earlier.example*' -and $kept -like '*old.example*') 'Clear last 24 hours keeps older visits'
+    Menu-On 'Old visit*' 'Delete from history'
+    Check ((Data 'history.txt') -notlike '*old.example*') 'one visit can be deleted'
+}
+
+Section 'bookmarks' {
+    Set-Content "$env:HABROW_DATA_DIR/shortcuts.txt" "$base/visit.html`tOld shortcut"
+    Start-Browser
+    Check ((Data 'bookmarks.txt') -like '*Old shortcut*') 'old shortcuts move to the bookmarks bar'
+    Check ((Named 'Old shortcut').Count -eq 1) 'the new tab page shows the bar'
+    Go "$base/secret.html"
+    Keys '^d'
+    Check ((Own-Dialog) -ne [IntPtr]::Zero) 'Ctrl+D asks for a name'
+    Fill '{ENTER}'
+    Check ((Data 'bookmarks.txt') -like '*secret.html*') 'Ctrl+D saves the bookmark'
+    Go 'habrow://bookmarks'
+    Press-Named 'Bookmarks bar*'
+    Press-Named 'New folder'
+    Fill 'Work{ENTER}'
+    Check ((Data 'bookmarks.txt') -like '*Work*') 'a folder can be made'
+    Press-Named 'Add bookmark'
+    Fill 'Added{TAB}https://added.example/{ENTER}'
+    Check ((Data 'bookmarks.txt') -like '*added.example*') 'a bookmark can be added to it'
+    Capture 'bookmarks-folder'
+    Menu-On 'Added*' "Edit$([char]0x2026)"
+    Fill 'Renamed{ENTER}'
+    Check ((Data 'bookmarks.txt') -like '*Renamed*') 'a bookmark can be edited'
+    $html = Join-Path $env:RUNNER_TEMP 'exported.html'
+    Remove-Item $html -ErrorAction SilentlyContinue
+    Press-Named 'Export to HTML file'
+    Fill "$html{ENTER}"
+    Check ([string](Get-Content $html -Raw -ErrorAction SilentlyContinue) -like '*added.example*') 'bookmarks are exported'
+    Menu-On 'Renamed*' 'Delete'
+    Check ((Data 'bookmarks.txt') -notlike '*added.example*') 'a bookmark can be deleted'
+    Press-Named 'Import from HTML file'
+    Fill "$html{ENTER}"
+    Check ((Own-Dialog) -ne [IntPtr]::Zero) 'an import reports what it added'
+    Fill '{ENTER}'
+    Check ((Data 'bookmarks.txt') -like '*added.example*') 'bookmarks are imported'
+}
+
+Section 'adblock' {
+    Set-Content "$env:HABROW_DATA_DIR/filters/custom.txt" '##.keep'
+    Start-Browser "$base/cosmetic.html"
+    Start-Sleep -Seconds 3
+    Check ((Title $script:p) -eq 'hidden hidden hidden - Habrow') "a custom rule hides ($(Title $script:p))"
+    Open-Settings
+    Check ((Named 'This site*protected').Count -eq 1) 'the Ad blocker page names the site it was opened from'
+    Scroll-Page 6
+    Capture 'adblock-page'
+    Press-Named 'Pause on this site'
+    Start-Sleep -Seconds 5
+    Check ((Named 'shown shown shown').Count -eq 1) 'pausing a site shows its elements'
+    Press-Named 'Resume blocking on this site'
+    Start-Sleep -Seconds 5
+    Check ((Named 'hidden hidden hidden').Count -eq 1) 'resuming hides them again'
+    Press-Named 'Turn off for this site'
+    Start-Sleep -Seconds 5
+    Check ((Data 'allow.txt') -like '*127.0.0.1*' -and (Named 'shown shown shown').Count -eq 1) 'blocking can be turned off for a site'
+    Press-Named 'Turn on for this site'
+    Start-Sleep -Seconds 5
+    Check ((Data 'allow.txt') -notlike '*127.0.0.1*' -and (Named 'hidden hidden hidden').Count -eq 1) 'and on again'
+    Scroll-Page -6
+    Press-Named 'EasyList*'
+    Check ((Data 'filters/lists.txt') -like '*easylist=off*') 'a list can be switched off'
+    Press-Named 'EasyList*'
+    Check ((Data 'filters/lists.txt') -like '*easylist=on*') 'and on again'
+    Scroll-Page 6
+    Press-Named 'Remove custom rules'
+    $dialog = Dialog 'Remove custom rules'
+    Check ($dialog -ne [IntPtr]::Zero) 'removing custom rules asks first'
+    if ($dialog -ne [IntPtr]::Zero) { Answer $dialog 6 }
+    Check ((Data 'filters/custom.txt') -notmatch '(?m)^##\.keep') 'custom rules are removed'
+    Go "$base/cosmetic.html"
+    Start-Sleep -Seconds 3
+    Check ((Title $script:p) -eq 'hidden hidden shown - Habrow') "the removed rule no longer hides ($(Title $script:p))"
+    Go "$base/live.html"
+    Start-Sleep -Seconds 4
+    Check ((Title $script:p) -eq 'late hidden - Habrow') "an element added later is hidden ($(Title $script:p))"
+    Close-Browser
+    $log = Data 'log.txt'
+    Check ($log -like "*`tstarted*") 'the log records the start'
+    Check ($log -and $log -notmatch '127\.0\.0\.1|cosmetic|live\.html|late hidden') 'the log holds no address or title'
+}
+Stop-Process -Id $server.Id
+if ($failures) { throw "FEATURE failures: $($failures -join '; ')" }

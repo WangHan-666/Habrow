@@ -248,6 +248,8 @@ struct App {
     environment: Option<ICoreWebView2Environment>,
     tabs: Vec<Tab>,
     active: usize,
+    /// The web tab that was in front last, which the Ad blocker page is about.
+    last_web: u64,
     next_id: u64,
     data_dir: PathBuf,
     /// A private window: nothing about where it goes is written to disk.
@@ -584,6 +586,7 @@ pub fn run() -> Result<()> {
             environment: None,
             tabs: Vec::new(),
             active: 0,
+            last_web: 0,
             next_id: 0,
             data_dir: data_dir.clone(),
             private,
