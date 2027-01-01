@@ -287,7 +287,6 @@ impl App {
                 format!("Adblock on, {} blocked on this page. Turn off for this site", page.blocked),
             ),
         });
-        let total = BLOCKER.with_borrow(|b| b.as_ref().map(|b| b.stats.blocked));
         drop(page);
         let loading = tab.loading;
         let security = self.security();
