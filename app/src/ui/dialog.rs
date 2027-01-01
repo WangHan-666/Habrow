@@ -21,6 +21,10 @@ use super::window::create_child;
 use crate::theme::{self, Look, PAINT, Role};
 
 const CLASS: PCWSTR = w!("HabrowDialog");
+/// The dark layer over the window while a dialog is open.
+const SCRIM: PCWSTR = w!("HabrowScrim");
+/// How dark that layer is, out of 255.
+const SHADE: u8 = 110;
 /// A text that does not take `&` for a key hint (`SS_NOPREFIX`, which is in a `windows`
 /// feature the app does not turn on).
 const NO_PREFIX: u32 = 0x80;
@@ -30,10 +34,12 @@ const ARM: Duration = Duration::from_millis(400);
 /// Ids of the buttons, above the ones `IsDialogMessage` uses by itself (`IDOK`, `IDCANCEL`).
 const FIRST_BUTTON: usize = 100;
 /// Sizes at 96 DPI.
-const MARGIN: i32 = 20;
-const LABEL: i32 = 18;
-const EDIT: i32 = 28;
-const BUTTON: i32 = 32;
+const MARGIN: i32 = 24;
+const LABEL: i32 = 22;
+/// The rounded box of a text field, and the text box inside it.
+const FIELD: i32 = 38;
+const EDIT: i32 = 20;
+const BUTTON: i32 = 34;
 
 struct Dialog {
     window: HWND,
@@ -41,6 +47,10 @@ struct Dialog {
     owner: HWND,
     /// Fills the background; deleted with the dialog.
     brush: HBRUSH,
+    /// The dark layer behind the dialog, if it has one.
+    scrim: Option<HWND>,
+    /// The boxes drawn around the text boxes.
+    fields: Vec<RECT>,
     buttons: Vec<HWND>,
     edits: Vec<HWND>,
     /// The number of the button Enter presses.
@@ -70,7 +80,9 @@ pub fn ask(owner: HWND, title: &str, message: &str, buttons: &[&str], default: u
 /// trimmed texts once `confirm` is clicked, else `None`.
 pub fn prompt(owner: HWND, title: &str, fields: &[(&str, &str)], confirm: &str) -> Option<Vec<String>> {
     let trimmed = |texts: Vec<String>| texts.iter().map(|t| t.trim().to_string()).collect();
-    show(owner, title, "", fields, &[confirm], 0).map(|(_, texts)| trimmed(texts))
+    show(owner, title, "", fields, &[confirm, "Cancel"], 0)
+        .filter(|(chosen, _)| *chosen == 0)
+        .map(|(_, texts)| trimmed(texts))
 }
 
 /// Creates, shows and runs a dialog. Its owner cannot be used meanwhile.
@@ -87,7 +99,11 @@ fn show(
     let first = dialog.edits.first().or_else(|| dialog.buttons.get(default)).copied();
     OPEN.with_borrow_mut(|open| open.push(dialog));
     let saved = ANSWER.with_borrow_mut(|answer| answer.take());
+    let scrim = dialog_scrim(window);
     unsafe {
+        if let Some(scrim) = scrim {
+            let _ = ShowWindow(scrim, SW_SHOWNOACTIVATE);
+        }
         let _ = ShowWindow(window, SW_SHOW);
         if let Some(first) = first {
             let _ = SetFocus(Some(first));
@@ -122,6 +138,49 @@ fn show(
         let _ = unsafe { EnableWindow(owner, true) };
     }
     ANSWER.with_borrow_mut(|answer| std::mem::replace(answer, saved))
+}
+
+/// The dark layer of the dialog with this window.
+fn dialog_scrim(window: HWND) -> Option<HWND> {
+    part(window, None, |d| d.scrim)
+}
+
+/// Covers what `owner` shows with a see-through dark layer, which belongs to `owner` and
+/// takes no input and no focus. The dialog is shown after it and so lies above it.
+fn shade(owner: HWND, instance: HINSTANCE) -> Option<HWND> {
+    let mut area = RECT::default();
+    let mut corner = POINT::default();
+    // SAFETY: queries on a window of this process, into locals.
+    unsafe {
+        if IsIconic(owner).as_bool() {
+            return None;
+        }
+        GetClientRect(owner, &mut area).ok()?;
+        if !ClientToScreen(owner, &mut corner).as_bool() {
+            return None;
+        }
+    }
+    // SAFETY: a registered class, and an owner that lives longer than the layer.
+    let scrim = unsafe {
+        CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+            SCRIM,
+            w!(""),
+            WS_POPUP,
+            corner.x,
+            corner.y,
+            area.right,
+            area.bottom,
+            Some(owner),
+            None,
+            Some(instance),
+            None,
+        )
+    }
+    .ok()?;
+    // SAFETY: the layered window made above.
+    let _ = unsafe { SetLayeredWindowAttributes(scrim, COLORREF(0), SHADE, LWA_ALPHA) };
+    Some(scrim)
 }
 
 /// False for a click or key meant for this dialog before the user can have seen it.
@@ -180,14 +239,17 @@ fn build(
     default: usize,
 ) -> Option<Dialog> {
     register()?;
-    let owner = OPEN.with_borrow(|open| open.last().map_or(owner, |d| d.window));
+    let nested = OPEN.with_borrow(|open| open.last().map(|d| d.window));
+    let owner = nested.unwrap_or(owner);
     let dpi = unsafe { GetDpiForWindow(owner) } as i32;
     let px = |v: i32| v * dpi / 96;
     let (palette, fonts) = PAINT.with_borrow(|p| (p.palette, p.fonts));
     let dc = unsafe { GetDC(Some(owner)) };
-    let widths: Vec<i32> = buttons.iter().map(|t| measure(dc, t, fonts.ui, 0).0 + px(28)).collect();
+    let widths: Vec<i32> =
+        buttons.iter().map(|t| (measure(dc, t, fonts.ui, 0).0 + px(36)).max(px(88))).collect();
     let inner =
-        px(360).max(widths.iter().sum::<i32>() + px(8) * widths.len().saturating_sub(1) as i32).min(px(680));
+        px(380).max(widths.iter().sum::<i32>() + px(8) * widths.len().saturating_sub(1) as i32).min(px(680));
+    let title_height = measure(dc, title, fonts.heading, inner).1;
     let text_height = measure(dc, message, fonts.ui, inner).1;
     let _ = unsafe { ReleaseDC(Some(owner), dc) };
 
@@ -197,13 +259,12 @@ fn build(
         right: px(MARGIN) + inner,
         bottom: top + height,
     };
-    let mut y = px(MARGIN) + text_height + if message.is_empty() { 0 } else { px(12) };
-    let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN;
-    let bottom = y + fields.len() as i32 * px(LABEL + EDIT + 12) + px(8 + BUTTON + MARGIN);
-    let mut outer = RECT { left: 0, top: 0, right: inner + 2 * px(MARGIN), bottom };
-    unsafe { AdjustWindowRectExForDpi(&mut outer, style, false, WINDOW_EX_STYLE::default(), dpi as u32) }
-        .ok()?;
-    let (width, height) = (outer.right - outer.left, outer.bottom - outer.top);
+    let text_top = px(MARGIN) + title_height + px(10);
+    let mut y = text_top + if message.is_empty() { px(6) } else { text_height + px(16) };
+    // No caption: there is nothing to drag, so the dialog stays where it is put.
+    let style = WS_POPUP | WS_CLIPCHILDREN;
+    let height = y + fields.len() as i32 * px(LABEL + FIELD + 14) + px(10 + BUTTON + MARGIN);
+    let width = inner + 2 * px(MARGIN);
     // Centred on the owner. A minimised owner has no place to centre on, so Windows chooses.
     let mut owner_area = RECT::default();
     let _ = unsafe { GetWindowRect(owner, &mut owner_area) };
@@ -233,26 +294,31 @@ fn build(
 
     let controls = Controls { window, instance };
     let mut edits = Vec::new();
+    let mut boxes = Vec::new();
     let mut made = Vec::new();
     // Made in one go: a control that cannot be made costs the whole dialog, not half of one.
     let placed = (|| -> Option<()> {
+        let heading = at(px(MARGIN), title_height);
+        controls.add(w!("STATIC"), title, NO_PREFIX, 0, heading, fonts.heading)?;
         if !message.is_empty() {
-            controls.add(w!("STATIC"), message, NO_PREFIX, 0, at(px(MARGIN), text_height), fonts.ui)?;
+            controls.add(w!("STATIC"), message, NO_PREFIX, 0, at(text_top, text_height), fonts.ui)?;
         }
         for (label, initial) in fields {
             controls.add(w!("STATIC"), label, NO_PREFIX, 0, at(y, px(LABEL)), fonts.ui)?;
             y += px(LABEL);
             let style = WS_TABSTOP.0 | ES_AUTOHSCROLL as u32;
-            let edit = controls.add(w!("EDIT"), initial, style, 0, at(y, px(EDIT)), fonts.field)?;
-            let margins = LPARAM(px(8) as isize | (px(8) as isize) << 16);
-            let flags = (EC_LEFTMARGIN | EC_RIGHTMARGIN) as usize;
-            unsafe {
-                let _ = SendMessageW(edit, EM_SETMARGINS, Some(WPARAM(flags)), Some(margins));
-            }
+            let field = at(y, px(FIELD));
+            let text = RECT {
+                left: field.left + px(12),
+                right: field.right - px(12),
+                ..at(y + px(FIELD - EDIT) / 2, px(EDIT))
+            };
+            let edit = controls.add(w!("EDIT"), initial, style, 0, text, fonts.field)?;
+            boxes.push(field);
             edits.push(edit);
-            y += px(EDIT + 12);
+            y += px(FIELD + 14);
         }
-        y += px(8);
+        y += px(10);
         let mut edge = px(MARGIN) + inner;
         for (index, (text, &width)) in buttons.iter().zip(&widths).enumerate() {
             edge -= width;
@@ -266,7 +332,8 @@ fn build(
                 area,
                 fonts.ui,
             )?;
-            let look = Look { role: Role::Chip, text: (*text).to_string() };
+            let look =
+                Look { role: Role::DialogButton { primary: index == default }, text: (*text).to_string() };
             PAINT.with_borrow_mut(|p| p.looks.insert(button.0 as isize, look));
             made.push(button);
             edge -= px(8);
@@ -284,6 +351,16 @@ fn build(
         return None;
     }
     let brush = unsafe { CreateSolidBrush(color(palette.card)) };
+    // Rounded corners, where Windows has them (11 and later).
+    let corners = DWMWCP_ROUND;
+    let _ = unsafe {
+        DwmSetWindowAttribute(
+            window,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            (&corners as *const DWM_WINDOW_CORNER_PREFERENCE).cast(),
+            size_of_val(&corners) as u32,
+        )
+    };
     let value = BOOL::from(dark());
     let _ = unsafe {
         DwmSetWindowAttribute(
@@ -293,7 +370,19 @@ fn build(
             size_of_val(&value) as u32,
         )
     };
-    Some(Dialog { window, owner, brush, buttons: made, edits, default, shown: Instant::now() })
+    // A dialog over another dialog needs no layer of its own.
+    let scrim = if nested.is_none() { shade(owner, instance) } else { None };
+    Some(Dialog {
+        window,
+        owner,
+        brush,
+        scrim,
+        fields: boxes,
+        buttons: made,
+        edits,
+        default,
+        shown: Instant::now(),
+    })
 }
 
 /// The dialog's controls: created empty by `create_child`, then named and placed.
@@ -321,7 +410,19 @@ fn register() -> Option<()> {
     if REGISTERED.get() {
         return Some(());
     }
+    let scrim = WNDCLASSW {
+        lpfnWndProc: Some(scrim_proc),
+        hInstance: unsafe { GetModuleHandleW(None) }.ok()?.into(),
+        hCursor: unsafe { LoadCursorW(None, IDC_ARROW) }.ok()?,
+        hbrBackground: HBRUSH(unsafe { GetStockObject(BLACK_BRUSH) }.0),
+        lpszClassName: SCRIM,
+        ..Default::default()
+    };
+    if unsafe { RegisterClassW(&scrim) } == 0 {
+        return None;
+    }
     let class = WNDCLASSW {
+        style: CS_DROPSHADOW,
         lpfnWndProc: Some(dialog_proc),
         hInstance: unsafe { GetModuleHandleW(None) }.ok()?.into(),
         hCursor: unsafe { LoadCursorW(None, IDC_ARROW) }.ok()?,
@@ -333,6 +434,11 @@ fn register() -> Option<()> {
     }
     REGISTERED.set(true);
     Some(())
+}
+
+extern "system" fn scrim_proc(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    // SAFETY: the default handling, with the arguments as they came.
+    unsafe { DefWindowProcW(window, message, wparam, lparam) }
 }
 
 extern "system" fn dialog_proc(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -352,11 +458,18 @@ extern "system" fn dialog_proc(window: HWND, message: u32, wparam: WPARAM, lpara
         WM_ERASEBKGND => {
             let mut client = RECT::default();
             if unsafe { GetClientRect(window, &mut client) }.is_ok() {
-                unsafe {
-                    let _ = FillRect(HDC(wparam.0 as *mut _), &client, background(window));
-                }
+                let focused = unsafe { GetFocus() };
+                let (boxes, typing) = part(window, (Vec::new(), None), |d| {
+                    (d.fields.clone(), d.edits.iter().position(|&e| e == focused))
+                });
+                let dpi = unsafe { GetDpiForWindow(window) } as i32;
+                theme::paint_dialog(HDC(wparam.0 as *mut _), client, &boxes, typing, dpi);
             }
             return LRESULT(1);
+        }
+        // The ring of a field follows the focus.
+        WM_COMMAND if [EN_SETFOCUS, EN_KILLFOCUS].contains(&((wparam.0 >> 16) as u32)) => {
+            let _ = unsafe { InvalidateRect(Some(window), None, true) };
         }
         WM_CTLCOLORSTATIC => {
             let (text, back) = PAINT.with_borrow(|p| (p.palette.text, p.palette.card));
@@ -379,16 +492,21 @@ extern "system" fn dialog_proc(window: HWND, message: u32, wparam: WPARAM, lpara
             }
         }
         WM_DESTROY => {
-            OPEN.with_borrow_mut(|open| {
-                let Some(index) = open.iter().position(|d| d.window == window) else { return };
-                let dialog = open.remove(index);
+            let closed = OPEN.with_borrow_mut(|open| {
+                let index = open.iter().position(|d| d.window == window)?;
+                Some(open.remove(index))
+            });
+            if let Some(dialog) = closed {
                 for button in dialog.buttons {
                     PAINT.with_borrow_mut(|p| p.looks.remove(&(button.0 as isize)));
                 }
                 unsafe {
                     let _ = DeleteObject(dialog.brush.into());
+                    if let Some(scrim) = dialog.scrim {
+                        let _ = DestroyWindow(scrim);
+                    }
                 }
-            });
+            }
         }
         _ => return unsafe { DefWindowProcW(window, message, wparam, lparam) },
     }

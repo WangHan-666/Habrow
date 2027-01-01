@@ -159,6 +159,10 @@ pub enum Role {
     Tile,
     /// The "+" tile of the new tab page.
     AddTile,
+    /// A button of a dialog; the one Enter presses is filled.
+    DialogButton {
+        primary: bool,
+    },
     /// A section in the settings sidebar.
     Nav {
         selected: bool,
@@ -589,6 +593,21 @@ pub fn draw_button(draw: &NMCUSTOMDRAW) -> bool {
                     RECT { left: r.left + px(6), top: circle.bottom + px(6), right: r.right - px(6), ..r };
                 text(dc, &look.text, label, p.fonts.ui, c.muted, DT_CENTER | DT_END_ELLIPSIS);
             }
+            Role::DialogButton { primary } => {
+                fill(dc, r, c.card);
+                let pressed = down || hot;
+                if focused {
+                    round(dc, r, px(8), c.text, true);
+                }
+                let shape = if focused { inset(r, px(2)) } else { r };
+                let (back, ink) = match (primary, pressed) {
+                    (true, _) => (c.accent, c.page),
+                    (false, true) => (c.pressed, c.text),
+                    (false, false) => (c.hover, c.text),
+                };
+                round(dc, shape, px(8), back, true);
+                text(dc, &look.text, r, p.fonts.ui, ink, center);
+            }
             Role::Nav { selected, icon } => {
                 fill(dc, r, c.canvas);
                 if selected || hot || down || focused {
@@ -810,6 +829,28 @@ pub fn paint_window(client: RECT, screen: HDC) {
         SelectObject(dc, old);
         let _ = DeleteObject(bitmap.into());
         let _ = DeleteDC(dc);
+    });
+}
+
+/// The face of a dialog: its background and border, and a rounded box for each text field,
+/// ringed in the accent colour where the focus is.
+pub fn paint_dialog(dc: HDC, client: RECT, fields: &[RECT], typing: Option<usize>, dpi: i32) {
+    PAINT.with_borrow(|p| {
+        let c = p.palette;
+        let px = |v: i32| v * dpi / 96;
+        fill(dc, client, c.card);
+        // SAFETY: a brush made here, used once and deleted.
+        unsafe {
+            let brush = CreateSolidBrush(color(c.hover));
+            FrameRect(dc, &client, brush);
+            let _ = DeleteObject(brush.into());
+        }
+        for (i, &area) in fields.iter().enumerate() {
+            let active = typing == Some(i);
+            round(dc, area, px(10), if active { c.accent } else { c.faint }, true);
+            let ring = if active { px(2) } else { 1 };
+            round(dc, inset(area, ring), px(10) - ring, c.field, true);
+        }
     });
 }
 

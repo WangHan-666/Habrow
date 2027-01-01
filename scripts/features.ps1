@@ -650,6 +650,11 @@ Section 'bookmarks' {
     Check ((Read-Data 'bookmarks.txt') -like '*Old shortcut*') 'old shortcuts move to the bookmarks bar'
     Check ((Named 'Old shortcut').Count -eq 1) 'the new tab page shows the bar'
     Press-Named 'Add shortcut'
+    $d = New-Object U+RECT; $w = New-Object U+RECT
+    [U]::GetWindowRect((Own-Dialog), [ref]$d) | Out-Null
+    [U]::GetWindowRect($script:window, [ref]$w) | Out-Null
+    Check ([Math]::Abs(($d.Left + $d.Right) - ($w.Left + $w.Right)) -le 40) 'the dialog sits in the middle of the window'
+    Capture 'add-shortcut'
     Fill 'Tile{TAB}tile.example{ENTER}'
     Check ((Named 'Tile').Count -eq 1 -and (Read-Data 'bookmarks.txt') -like '*https://tile.example*') 'a shortcut can be added'
     Menu-On 'Tile' "Edit$([char]0x2026)"
