@@ -312,6 +312,7 @@ impl App {
             tips::add(tile);
             self.tiles.push(tile);
         }
+        self.look(self.add_tile, Role::AddTile, "Add shortcut", "Add shortcut");
         self.layout();
     }
 
@@ -433,6 +434,8 @@ pub(super) fn run_command(window: HWND, id: u16, control: HWND) {
         }
         // Each of these opens a dialog of its own, or saves with a box on failure.
         ADD_SHORTCUT
+        | ADD_TILE
+        | EDIT_SHORTCUT
         | REMOVE_SHORTCUT
         | bookmarks::BOOKMARK_ADD
         | bookmarks::BOOKMARK_NEW_FOLDER
@@ -519,7 +522,10 @@ pub(super) fn context_menu(window: HWND, control: HWND, lparam: LPARAM) {
             }
             Some(entries)
         } else if app.tiles.contains(&control) {
-            Some(vec![item(REMOVE_SHORTCUT, glyph::CLOSE, "Remove", "")])
+            Some(vec![
+                item(EDIT_SHORTCUT, glyph::PIN, "Edit…", ""),
+                item(REMOVE_SHORTCUT, glyph::CLOSE, "Remove", ""),
+            ])
         } else if app.page_controls.iter().any(|c| c.0 == control && c.1 == HISTORY_ROW) {
             Some(vec![item(DELETE_VISIT, glyph::CLOSE, "Delete from history", "")])
         } else if app.page_controls.iter().any(|c| c.0 == control && c.1 == BOOKMARK_ROW) {

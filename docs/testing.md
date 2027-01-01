@@ -118,7 +118,7 @@ It checks:
 
 - The text box menu (Cut, Paste, Select all), the address bar (a click selects all, a click on the
   page cancels typing), and tooltips.
-- The new tab page search box.
+- The new tab page: no search box, and adding, editing and removing a shortcut.
 - Tabs: Duplicate, the middle button, Pin, Mute, the Escape key, and zooming with Ctrl and the
   mouse wheel.
 - Downloads: a file is downloaded, the downloads popup opens and goes away after a minimize, the

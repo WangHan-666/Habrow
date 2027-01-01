@@ -106,6 +106,13 @@ pub(super) fn dialog_command(window: HWND, id: u16, control: HWND) {
         BOOKMARK_NEW_FOLDER => new_folder(window),
         BOOKMARK_EDIT => edit(window, control),
         BOOKMARK_DELETE => delete(window, control),
+        ADD_TILE => add_tile(window),
+        EDIT_SHORTCUT => {
+            refresh();
+            if let Some(id) = tile_id(control) {
+                edit_node(window, id);
+            }
+        }
         REMOVE_SHORTCUT => remove_tile(control),
         BOOKMARK_IMPORT => import_file(window),
         BOOKMARK_EXPORT => export_file(window),
@@ -175,7 +182,12 @@ fn new_folder(window: HWND) {
 
 /// "Edit" or "Rename" from the menu of a row.
 fn edit(window: HWND, control: HWND) {
-    let Some(id) = with(|app| app.bookmark_at(control)).flatten() else { return };
+    if let Some(id) = with(|app| app.bookmark_at(control)).flatten() {
+        edit_node(window, id);
+    }
+}
+
+fn edit_node(window: HWND, id: Id) {
     let Some(node) = with(|app| app.bookmarks.node(&id).cloned()).flatten() else { return };
     let changed = match &node {
         Node::Page(page) => {
@@ -236,20 +248,38 @@ fn delete(window: HWND, control: HWND) {
 
 /// "Remove" from the menu of a tile: takes that page off the bar.
 fn remove_tile(control: HWND) {
-    // The tile shows the address; the page is the first one on the bar that has it, which is
-    // the one the tiles are made from. The list is read again first, so that it is the list
-    // as it is now.
     refresh();
-    let found = with(|app| {
+    if let Some(id) = tile_id(control)
+        && with(|app| app.bookmark_remove(&id)) == Some(true)
+    {
+        save();
+    }
+}
+
+/// The bookmark behind a tile: the first one on the bar with its address, which is the one
+/// the tiles are made from. The list is to be read again first.
+fn tile_id(control: HWND) -> Option<Id> {
+    with(|app| {
         let index = app.tiles.iter().position(|t| *t == control)?;
         let url = app.bookmarks.bar_pages().get(index)?.0.clone();
         Some(app.bookmarks.find_by_url(&url).into_iter().find(|(id, _)| id.root == Root::Bar)?.0)
     })
-    .flatten();
-    if let Some(id) = found
-        && with(|app| app.bookmark_remove(&id)) == Some(true)
-    {
-        save();
+    .flatten()
+}
+
+/// The "+" tile: a new shortcut on the bar. The address may be typed without `https://`.
+fn add_tile(window: HWND) {
+    let fields = [("Name", ""), ("Address", "")];
+    let Some(texts) = dialog::prompt(window, "Add shortcut", &fields, "Save") else { return };
+    let (Some(name), Some(typed)) = (texts.first(), texts.get(1)) else { return };
+    let Some(address) = settings::page_address(typed) else {
+        return explain(window, "Not saved", AddError::Url);
+    };
+    refresh();
+    match with(|app| app.bookmark_add(&address, name)) {
+        Some(Ok(())) => save(),
+        Some(Err(error)) => explain(window, "Not saved", error),
+        None => {}
     }
 }
 

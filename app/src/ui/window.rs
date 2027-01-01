@@ -86,7 +86,7 @@ impl App {
         let shield = px(36);
         let badge = if self.private { px(72) } else { 0 };
         let (from, to) = (x + px(6), menu_left - size - px(10) - shield - badge);
-        let wide = (to - from).clamp(0, px(640));
+        let wide = (to - from).clamp(0, px(760));
         let left = ((width - wide) / 2).min(to - wide).max(from);
         let pill = RECT { left, top: strip + px(6), right: left + wide, bottom: strip + px(40) };
 
@@ -101,14 +101,6 @@ impl App {
         place(self.shield, pill.right + px(4), pill.top + px(1), px(32), px(32));
 
         let top = strip + bar;
-        let search_width = (width - px(80)).min(px(584)).max(px(200));
-        let middle = top + (height - top) / 2;
-        let search_pill = RECT {
-            left: (width - search_width) / 2,
-            top: middle - px(40),
-            right: (width + search_width) / 2,
-            bottom: middle + px(6),
-        };
         let settings = self.tabs.get(self.active).is_some_and(|t| t.settings);
         let nav = if width >= px(760) { px(220) } else { px(150) };
         let card = (width - nav - px(64)).min(px(680)).max(px(200));
@@ -120,35 +112,31 @@ impl App {
             right: left + card,
             bottom: top + px(50),
         };
-        let search_pill = if filter { filter_pill } else { search_pill };
-        let hint = if self.on_page(HISTORY_SECTION) {
-            w!("Search history")
-        } else if filter {
-            w!("Search bookmarks")
-        } else {
-            w!("Search the web")
-        };
+        let hint = if self.on_page(HISTORY_SECTION) { w!("Search history") } else { w!("Search bookmarks") };
         unsafe {
             let hint = LPARAM(hint.as_ptr() as isize);
             SendMessageW(self.search, EM_SETCUEBANNER, Some(WPARAM(1)), Some(hint));
         }
-        if filter {
-            let w = filter_pill.right - filter_pill.left;
-            place(self.search, filter_pill.left + px(40), filter_pill.top + px(8), w - px(52), px(20));
-        } else {
-            let (x, y) = (search_pill.left + px(48), search_pill.top + px(13));
-            place(self.search, x, y, search_width - px(66), px(20));
-        }
-        let _ = unsafe { ShowWindow(self.search, if blank || filter { SW_SHOW } else { SW_HIDE }) };
+        let w = filter_pill.right - filter_pill.left;
+        place(self.search, filter_pill.left + px(40), filter_pill.top + px(8), w - px(52), px(20));
+        let _ = unsafe { ShowWindow(self.search, if filter { SW_SHOW } else { SW_HIDE }) };
 
+        // The shortcuts, and "+" while there is room for another, in the middle of the page.
         let (tile_width, tile_height) = (px(112), px(100));
+        let adding = self.tiles.len() < settings::MAX_SHORTCUTS;
+        let cells: Vec<HWND> = self.tiles.iter().copied().chain(adding.then_some(self.add_tile)).collect();
         let columns = ((width - px(40)) / tile_width).clamp(1, 4) as usize;
-        for (i, tile) in self.tiles.iter().enumerate() {
-            let in_row = (self.tiles.len() - i / columns * columns).min(columns) as i32;
+        let rows = cells.len().div_ceil(columns) as i32;
+        let first_row = top + ((height - top - rows * tile_height) / 2 - px(40)).max(px(24));
+        for (i, cell) in cells.iter().enumerate() {
+            let in_row = (cells.len() - i / columns * columns).min(columns) as i32;
             let x = (width - in_row * tile_width) / 2 + (i % columns) as i32 * tile_width;
-            let y = search_pill.bottom + px(64) + (i / columns) as i32 * tile_height;
-            place(*tile, x + px(4), y, tile_width - px(8), tile_height - px(4));
-            let _ = unsafe { ShowWindow(*tile, if blank { SW_SHOW } else { SW_HIDE }) };
+            let y = first_row + (i / columns) as i32 * tile_height;
+            place(*cell, x + px(4), y, tile_width - px(8), tile_height - px(4));
+            let _ = unsafe { ShowWindow(*cell, if blank { SW_SHOW } else { SW_HIDE }) };
+        }
+        if !adding {
+            let _ = unsafe { ShowWindow(self.add_tile, SW_HIDE) };
         }
 
         let row = self.row_height();
@@ -181,15 +169,11 @@ impl App {
             };
             p.scene.new_tab = blank;
             p.scene.filter = filter;
-            p.scene.search_pill = search_pill;
+            p.scene.search_pill = filter_pill;
             p.scene.address = self.address.0 as isize;
             p.scene.search = self.search.0 as isize;
-            p.scene.title = RECT {
-                left: 0,
-                top: search_pill.top - px(110),
-                right: width,
-                bottom: search_pill.top - px(28),
-            };
+            let below = first_row + rows * tile_height;
+            p.scene.note = RECT { left: 0, top: below + px(16), right: width, bottom: below + px(40) };
         });
         if let Some(tab) = self.tabs.get(self.active)
             && let Some(controller) = tab.controller.as_ref()
@@ -307,15 +291,9 @@ impl App {
         drop(page);
         let loading = tab.loading;
         let security = self.security();
-        let subtitle = match total {
-            _ if self.private => "History and site data are not kept. Downloaded files stay.".to_string(),
-            _ if !self.settings.adblock => "The ad blocker is turned off".to_string(),
-            None => "Preparing the ad blocker...".to_string(),
-            Some(total) => format!("{total} ads and trackers blocked in this session"),
-        };
         self.look(self.shield, Role::Shield, &count, &name);
         let changed = PAINT.with_borrow_mut(|p| {
-            let next = Scene { loading, security, subtitle, ..p.scene.clone() };
+            let next = Scene { loading, security, ..p.scene.clone() };
             let changed = next != p.scene;
             p.scene = next;
             changed

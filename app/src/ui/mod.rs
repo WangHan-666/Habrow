@@ -83,6 +83,9 @@ const SHOW_KEYS: u16 = 117;
 const TOGGLE_ADBLOCK: u16 = 118;
 const OPEN_SHORTCUT: u16 = 119;
 const REMOVE_SHORTCUT: u16 = 120;
+const EDIT_SHORTCUT: u16 = 124;
+/// The "+" tile of the new tab page.
+const ADD_TILE: u16 = 125;
 // One id per choice, in the order of `Search::ALL` and `Theme::ALL`.
 const SEARCH_WITH: u16 = 130;
 const THEME: u16 = 140;
@@ -221,6 +224,7 @@ struct App {
     downloads: HWND,
     menu: HWND,
     tiles: Vec<HWND>,
+    add_tile: HWND,
     /// Sidebar and rows of the settings page, with their command ids.
     page_controls: Vec<(HWND, u16)>,
     section: usize,
@@ -562,6 +566,7 @@ pub fn run() -> Result<()> {
             downloads: child(w!("BUTTON"), w!("Downloads"), button, DOWNLOADS)?,
             menu: child(w!("BUTTON"), w!("Settings and more"), button, MENU)?,
             tiles: Vec::new(),
+            add_tile: child(w!("BUTTON"), w!("Add shortcut"), button, ADD_TILE)?,
             page_controls: Vec::new(),
             section: 0,
             scroll: 0,
@@ -607,7 +612,14 @@ pub fn run() -> Result<()> {
         }
         tips::create(window, instance);
         let buttons = app.tools.iter().chain(&app.captions).chain(&app.tiles);
-        for button in buttons.chain([&app.new_tab, &app.shield, &app.downloads, &app.menu, &app.zoom_chip]) {
+        for button in buttons.chain([
+            &app.new_tab,
+            &app.shield,
+            &app.downloads,
+            &app.menu,
+            &app.zoom_chip,
+            &app.add_tile,
+        ]) {
             tips::add(*button);
         }
         APP.set(Some(app));

@@ -166,15 +166,8 @@ Check (TooltipShown) 'hovering a button shows a tooltip'
 Capture 'tooltip'
 
 Keys '^t'
-$r = New-Object U+RECT
-[U]::GetWindowRect($search, [ref]$r) | Out-Null
-Click ($r.Left + 20) ($r.Top + 8)
-Keys 'half typed'
-Check ((TextOf $search) -eq 'half typed') 'new tab search box takes typing'
-Click 60 600
-Check ((TextOf $search) -eq '') "click outside cancels the search ($(TextOf $search))"
-Keys 'ignored'
-Check ((TextOf $search) -eq '') 'the search box lost the focus'
+Check (-not [U]::IsWindowVisible($search)) 'the new tab page has no search box'
+Check ((Named 'Add shortcut').Count -eq 1) 'the new tab page offers to add a shortcut'
 Capture 'newtab-light'
 Keys '^w'
 
@@ -656,6 +649,15 @@ Section 'bookmarks' {
     Start-Browser
     Check ((Read-Data 'bookmarks.txt') -like '*Old shortcut*') 'old shortcuts move to the bookmarks bar'
     Check ((Named 'Old shortcut').Count -eq 1) 'the new tab page shows the bar'
+    Press-Named 'Add shortcut'
+    Fill 'Tile{TAB}tile.example{ENTER}'
+    Check ((Named 'Tile').Count -eq 1 -and (Read-Data 'bookmarks.txt') -like '*https://tile.example*') 'a shortcut can be added'
+    Menu-On 'Tile' "Edit$([char]0x2026)"
+    Fill 'Changed{ENTER}'
+    Check ((Named 'Changed').Count -eq 1) 'a shortcut can be edited'
+    Menu-On 'Changed' 'Remove'
+    Check ((Named 'Changed').Count -eq 0 -and (Read-Data 'bookmarks.txt') -notlike '*tile.example*') 'a shortcut can be removed'
+    Capture 'newtab-shortcuts'
     Go "$base/secret.html"
     Keys '^d'
     Check ((Own-Dialog) -ne [IntPtr]::Zero) 'Ctrl+D asks for a name'

@@ -115,7 +115,6 @@ pub struct Fonts {
     pub field: HFONT,
     pub icon: HFONT,
     pub small_icon: HFONT,
-    pub title: HFONT,
     pub heading: HFONT,
     pub badge: HFONT,
 }
@@ -158,6 +157,8 @@ pub enum Role {
     Menu,
     /// A shortcut on the new tab page.
     Tile,
+    /// The "+" tile of the new tab page.
+    AddTile,
     /// A section in the settings sidebar.
     Nav {
         selected: bool,
@@ -214,8 +215,8 @@ pub struct Scene {
     /// The two text boxes, to draw a ring around the one being typed in.
     pub address: isize,
     pub search: isize,
-    pub title: RECT,
-    pub subtitle: String,
+    /// Where a private window says what it does not keep.
+    pub note: RECT,
     /// Heading of the settings section, empty on other pages.
     pub section: &'static str,
     pub sidebar_title: RECT,
@@ -355,14 +356,13 @@ pub fn set_dpi(dpi: i32) -> Fonts {
         field: font(px(15), w!("Segoe UI")),
         icon: font(px(15), w!("Segoe MDL2 Assets")),
         small_icon: font(px(10), w!("Segoe MDL2 Assets")),
-        title: font(px(56), w!("Segoe UI")),
         heading: font(px(20), w!("Segoe UI Semibold")),
         badge: font(px(10), w!("Segoe UI Semibold")),
     };
     PAINT.with_borrow_mut(|p| {
         let old = std::mem::replace(&mut p.fonts, fonts);
         p.dpi = dpi;
-        for f in [old.ui, old.field, old.icon, old.small_icon, old.title, old.heading, old.badge] {
+        for f in [old.ui, old.field, old.icon, old.small_icon, old.heading, old.badge] {
             let _ = unsafe { DeleteObject(f.into()) };
         }
     });
@@ -574,6 +574,20 @@ pub fn draw_button(draw: &NMCUSTOMDRAW) -> bool {
                 let label =
                     RECT { left: r.left + px(6), top: circle.bottom + px(6), right: r.right - px(6), ..r };
                 text(dc, &look.text, label, p.fonts.ui, c.text, DT_CENTER | DT_END_ELLIPSIS);
+            }
+            Role::AddTile => {
+                fill(dc, r, c.page);
+                if hot || down || focused {
+                    round(dc, r, px(8), if down { c.pressed } else { c.hover }, true);
+                }
+                let x = (r.left + r.right) / 2;
+                let circle =
+                    RECT { left: x - px(24), top: r.top + px(10), right: x + px(24), bottom: r.top + px(58) };
+                round(dc, circle, px(24), c.field, true);
+                text(dc, glyph::ADD, circle, p.fonts.icon, c.muted, center);
+                let label =
+                    RECT { left: r.left + px(6), top: circle.bottom + px(6), right: r.right - px(6), ..r };
+                text(dc, &look.text, label, p.fonts.ui, c.muted, DT_CENTER | DT_END_ELLIPSIS);
             }
             Role::Nav { selected, icon } => {
                 fill(dc, r, c.canvas);
@@ -787,19 +801,9 @@ pub fn paint_window(client: RECT, screen: HDC) {
             text(dc, glyph::SEARCH, icon_area, p.fonts.icon, c.muted, DT_CENTER);
         }
 
-        if s.new_tab {
-            let name = if private { "Private window" } else { "Habrow" };
-            text(dc, name, s.title, p.fonts.title, c.text, DT_CENTER);
-            boxed(s.search_pill, px(23), focus == s.search, c.hover);
-            let icon_area = RECT {
-                left: s.search_pill.left + px(14),
-                right: s.search_pill.left + px(40),
-                ..s.search_pill
-            };
-            text(dc, glyph::SEARCH, icon_area, p.fonts.icon, c.muted, DT_CENTER);
-            let below =
-                RECT { top: s.search_pill.bottom + px(14), bottom: s.search_pill.bottom + px(38), ..client };
-            text(dc, &s.subtitle, below, p.fonts.ui, c.muted, DT_CENTER);
+        if s.new_tab && private {
+            let note = "History and site data are not kept. Downloaded files stay.";
+            text(dc, note, s.note, p.fonts.ui, c.muted, DT_CENTER);
         }
 
         let _ = BitBlt(screen, 0, 0, width, height, Some(dc), 0, 0, SRCCOPY);
