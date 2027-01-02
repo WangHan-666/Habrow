@@ -744,13 +744,18 @@ Section 'site' {
 
     Start-Browser "--app=$base/light.html"
     Check ((Named 'Reload').Count -eq 0 -and (Named 'New tab').Count -eq 0) 'an app window has no tabs or toolbar'
-    $text = New-Object System.Text.StringBuilder 300
-    [U]::GetWindowText($script:window, $text, 300) | Out-Null
+    function Window-Text { $text = New-Object System.Text.StringBuilder 300; [U]::GetWindowText($script:window, $text, 300) | Out-Null; $text.ToString() }
+    Check ((Window-Text) -eq 'Light site') "its title is the page's ($(Window-Text))"
+    # Which window Windows takes for the main one: printed, to see that no stray window shows.
+    Add-Type -Namespace W -Name Info -MemberDefinition '[System.Runtime.InteropServices.DllImport("user32.dll", CharSet=System.Runtime.InteropServices.CharSet.Unicode)] public static extern int GetClassName(System.IntPtr w, System.Text.StringBuilder s, int n); [System.Runtime.InteropServices.DllImport("user32.dll")] public static extern int GetWindowLong(System.IntPtr w, int i);'
     $script:p.Refresh()
-    Write-Output "APPSTATE exited=$($script:p.HasExited) code=$(if ($script:p.HasExited) { '{0:X8}' -f $script:p.ExitCode }) first=$($script:window) now=$($script:p.MainWindowHandle) text='$text' main='$($script:p.MainWindowTitle)' buttons=$(@(Buttons $script:window | Where-Object Visible).Text -join ',')"
-    Check ((Title $script:p) -eq 'Light site') "its title is the page's ($(Title $script:p))"
+    $other = $script:p.MainWindowHandle
+    $class = New-Object System.Text.StringBuilder 100
+    [W.Info]::GetClassName($other, $class, 100) | Out-Null
+    $r = New-Object U+RECT; [U]::GetWindowRect($other, [ref]$r) | Out-Null
+    Write-Output "APPSTATE main=$other own=$($script:window) class=$class rect=$($r.Left),$($r.Top),$($r.Right),$($r.Bottom) style=$('{0:X8}' -f [W.Info]::GetWindowLong($other, -16))"
     Keys '^t'
-    Check ((Named 'Light site').Count -le 1 -and (Title $script:p) -eq 'Light site') 'Ctrl+T does nothing there'
+    Check ((Named 'New tab').Count -eq 0 -and (Window-Text) -eq 'Light site') 'Ctrl+T does nothing there'
     Capture 'app-window'
     Close-Browser
 }
