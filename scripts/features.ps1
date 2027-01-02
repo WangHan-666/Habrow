@@ -644,7 +644,10 @@ Section 'keys' {
     $r = New-Object U+RECT
     [U]::GetWindowRect($script:window, [ref]$r) | Out-Null
     Check (-not (Covers-Screen) -and (Named 'Reload').Count -eq 1) "a new tab leaves the full screen (window $($r.Left),$($r.Top),$($r.Right),$($r.Bottom); tabs $((Named 'New tab').Count), reload $((Named 'Reload').Count))"
+    # Closing the new tab returns to the video, which is still in full screen; close that too.
     Keys '^w'
+    Keys '^w'
+    Check ((Named 'Close').Count -eq 1 -and -not (Covers-Screen)) 'closing the video tab brings the window buttons back'
     # The window buttons, clicked with the mouse.
     Add-Type -Namespace W -Name Win -MemberDefinition '[System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool IsZoomed(System.IntPtr w); [System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool IsIconic(System.IntPtr w); [System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool ShowWindow(System.IntPtr w, int how);'
     function Caption-State { "zoomed $([W.Win]::IsZoomed($script:window)); buttons $(@(Buttons $script:window | Where-Object { $_.Text -in 'Minimize', 'Maximize', 'Restore', 'Close' } | ForEach-Object { "$($_.Text)=$($_.Visible)" }) -join ' ')" }
