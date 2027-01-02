@@ -181,6 +181,13 @@ Start-Sleep -Seconds 4
 $tip = TooltipText
 Check ($tip -match 'Memory: [1-9]\d* MB') "hovering a tab shows how much memory it uses ($($tip -replace '\s+', ' '))"
 Capture 'tab-memory'
+$script:p.Refresh()
+$why = ''
+if ($script:p.HasExited) {
+    $why = 'exit code 0x{0:X8}; ' -f $script:p.ExitCode
+    $why += (Get-WinEvent -FilterHashtable @{ LogName = 'Application'; Id = 1000 } -MaxEvents 1 -ErrorAction SilentlyContinue).Message
+}
+Check (-not $script:p.HasExited) "and the browser keeps running ($($why -replace '\s+', ' '))"
 
 Keys '^t'
 Check (-not [U]::IsWindowVisible($search)) 'the new tab page has no search box'
