@@ -581,7 +581,7 @@ fn recent_downloads(app: &mut App) -> Vec<menu::Entry> {
         .rev()
         .take(5)
         .zip(RECENT_FILE..)
-        .map(|(i, id)| menu::item(id, glyph::OPEN, &app.download_summary(i), ""))
+        .map(|(i, id)| app.download_entry(i, id))
         .collect();
     if entries.is_empty() {
         entries.push(menu::item(OPEN_FOLDER, glyph::FOLDER, "Open downloads folder", ""));

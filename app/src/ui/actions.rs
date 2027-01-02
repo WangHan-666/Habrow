@@ -47,6 +47,19 @@ impl Download {
         display_name(file_name(&self.path))
     }
 
+    /// A picture of what kind of file it is.
+    pub fn icon(&self) -> &'static str {
+        let extension = self.path.rsplit('.').next().unwrap_or_default().to_ascii_lowercase();
+        match extension.as_str() {
+            "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "svg" => "\u{EB9F}",
+            "mp4" | "mkv" | "webm" | "avi" | "mov" => "\u{E714}",
+            "mp3" | "wav" | "flac" | "ogg" | "m4a" => "\u{E8D6}",
+            "zip" | "rar" | "7z" | "gz" | "tar" => "\u{F012}",
+            "exe" | "msi" | "apk" => "\u{ECAA}",
+            _ => glyph::OPEN,
+        }
+    }
+
     pub(super) fn unfinished(&self) -> bool {
         matches!(self.state, State::Active | State::Paused)
     }
@@ -66,7 +79,15 @@ impl Download {
         match self.state {
             State::Active => format!("{size}{of}"),
             State::Paused => format!("Paused, {size}{of}"),
-            State::Done => "Done".into(),
+            // The size of the file as it is now, and where it came from.
+            State::Done => match std::fs::metadata(&self.path) {
+                Ok(file) => {
+                    let size = format_size(i64::try_from(file.len()).unwrap_or(i64::MAX));
+                    let from = browser_core::adblock::site_host(&self.url);
+                    from.map_or_else(|| size.clone(), |host| format!("{size} from {host}"))
+                }
+                Err(_) => "No longer on disk".into(),
+            },
             State::Failed => "Failed or cancelled".into(),
         }
     }

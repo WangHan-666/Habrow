@@ -1,9 +1,6 @@
 //! The settings page, which also holds the downloads and history lists.
 
-use browser_core::{
-    browsing::format_size,
-    settings::{Dns, Search, Theme},
-};
+use browser_core::settings::{Dns, Search, Theme};
 use windows::Win32::{
     Foundation::{FILETIME, SYSTEMTIME},
     System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime},
@@ -152,10 +149,7 @@ impl App {
             DOWNLOADS_SECTION => {
                 let mut rows = vec![row(OPEN_FOLDER, "Open downloads folder".into(), Row::Link)];
                 for (i, d) in self.files.iter().enumerate().rev() {
-                    let kind = match d.percent() {
-                        Some(percent) => Row::Progress(percent),
-                        None => Row::Link,
-                    };
+                    let kind = Row::File(d.icon(), d.percent());
                     rows.push((DOWNLOAD_ROW, format!("{}\t{}", d.name(), d.describe()), kind, i));
                 }
                 if self.files.is_empty() {
@@ -308,9 +302,9 @@ impl App {
         self.row_keys.get(position.checked_sub(SECTIONS.len())?).copied()
     }
 
-    pub(super) fn download_summary(&self, index: usize) -> String {
+    pub(super) fn download_entry(&self, index: usize, id: u16) -> menu::Entry {
         let d = &self.files[index];
-        let size = if d.total > 0 { format_size(d.total) } else { String::new() };
-        format!("{}  {size}", d.name())
+        let (icon, name) = (d.icon(), d.name());
+        menu::Entry::File { id, icon, name, detail: d.describe(), percent: d.percent() }
     }
 }

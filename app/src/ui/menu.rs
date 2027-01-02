@@ -21,7 +21,20 @@ use windows::{
 use crate::theme::{self, Look, PAINT, Role};
 
 pub enum Entry {
-    Item { id: u16, icon: &'static str, label: String, hint: &'static str },
+    Item {
+        id: u16,
+        icon: &'static str,
+        label: String,
+        hint: &'static str,
+    },
+    /// A downloaded file: taller, with a second line under its name.
+    File {
+        id: u16,
+        icon: &'static str,
+        name: String,
+        detail: String,
+        percent: Option<u8>,
+    },
     Line,
 }
 
@@ -77,9 +90,14 @@ pub fn show(owner: HWND, at: POINT, right: bool, target: HWND, entries: &[Entry]
     close();
     let dpi = unsafe { GetDpiForWindow(owner) } as i32;
     let px = |v: i32| v * dpi / 96;
-    let width = px(320);
-    let height: i32 =
-        px(12) + entries.iter().map(|e| if matches!(e, Entry::Line) { px(9) } else { px(34) }).sum::<i32>();
+    let files = entries.iter().any(|e| matches!(e, Entry::File { .. }));
+    let width = px(if files { 380 } else { 320 });
+    let tall = |entry: &Entry| match entry {
+        Entry::Line => px(9),
+        Entry::File { .. } => px(56),
+        Entry::Item { .. } => px(34),
+    };
+    let height: i32 = px(12) + entries.iter().map(tall).sum::<i32>();
     let mut x = if right { at.x - width } else { at.x };
     let mut y = at.y;
     let mut screen = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
@@ -117,31 +135,41 @@ pub fn show(owner: HWND, at: POINT, right: bool, target: HWND, entries: &[Entry]
         let mut open = Open { window, owner, target, lines: Vec::new(), buttons: Vec::new() };
         let mut top = px(6);
         for entry in entries {
-            let Entry::Item { id, icon, label, hint } = entry else {
-                open.lines.push(top + px(4));
-                top += px(9);
-                continue;
+            // The name read out, what is painted, and how.
+            let (id, name, shown, role) = match entry {
+                Entry::Line => {
+                    open.lines.push(top + px(4));
+                    top += tall(entry);
+                    continue;
+                }
+                Entry::Item { id, icon, label, hint } => {
+                    (id, label.clone(), label.clone(), Role::MenuItem { icon, hint })
+                }
+                Entry::File { id, icon, name, detail, percent } => {
+                    let role = Role::FileItem { icon, percent: *percent };
+                    (id, format!("{name}  {detail}"), format!("{name}\t{detail}"), role)
+                }
             };
             let button = CreateWindowExW(
                 WINDOW_EX_STYLE::default(),
                 w!("BUTTON"),
-                &HSTRING::from(label),
+                &HSTRING::from(name),
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
                 1,
                 top,
                 width - 2,
-                px(34),
+                tall(entry),
                 Some(window),
                 Some(HMENU(*id as usize as *mut _)),
                 Some(instance),
                 None,
             );
             if let Ok(button) = button {
-                let look = Look { role: Role::MenuItem { icon, hint }, text: label.clone() };
+                let look = Look { role, text: shown };
                 PAINT.with_borrow_mut(|p| p.looks.insert(button.0 as isize, look));
                 open.buttons.push(button);
             }
-            top += px(34);
+            top += tall(entry);
         }
         let first = open.buttons.first().copied();
         OPEN.set(Some(open));

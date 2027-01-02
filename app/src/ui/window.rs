@@ -325,11 +325,10 @@ impl App {
             ),
         });
         drop(page);
-        let loading = tab.loading;
         let security = self.security();
         self.look(self.shield, Role::Shield, &count, &name);
         let changed = PAINT.with_borrow_mut(|p| {
-            let next = Scene { loading, security, ..p.scene.clone() };
+            let next = Scene { security, ..p.scene.clone() };
             let changed = next != p.scene;
             p.scene = next;
             changed

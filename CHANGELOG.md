@@ -7,6 +7,7 @@ All notable changes to Habrow are documented here. The format follows
 
 ### Added
 
+- Downloads show the kind of file, its size and where it came from, in the menu and on their page.
 - "Force dark mode on this site" in the menu, kept per site.
 - "Open this site as an app" in the menu: a window of its own and a desktop shortcut.
 - Resting the mouse on a tab shows how much memory its page uses.

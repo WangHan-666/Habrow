@@ -140,6 +140,11 @@ pub enum Role {
     Suggestion {
         selected: bool,
     },
+    /// A downloaded file in the drop-down menu.
+    FileItem {
+        icon: &'static str,
+        percent: Option<u8>,
+    },
     MenuItem {
         icon: &'static str,
         hint: &'static str,
@@ -189,8 +194,8 @@ pub enum Row {
     Switch(bool),
     Choice(bool),
     Link,
-    /// A download under way.
-    Progress(u8),
+    /// A downloaded file, with how far it is while under way.
+    File(&'static str, Option<u8>),
     /// Text only. A tab splits it into two columns.
     Info,
 }
@@ -209,7 +214,6 @@ pub struct Scene {
     pub pill: RECT,
     /// The "Private" badge; empty in a normal window.
     pub private: RECT,
-    pub loading: bool,
     /// Glyph and label at the start of the address bar.
     pub security: (&'static str, &'static str),
     pub new_tab: bool,
@@ -704,13 +708,11 @@ pub fn draw_button(draw: &NMCUSTOMDRAW) -> bool {
                         c.hover,
                     );
                 }
-                let mut area = RECT { left: r.left + px(20), right: r.right - px(20), ..r };
-                if let Row::Progress(percent) = kind {
-                    let track = RECT { top: r.bottom - px(10), bottom: r.bottom - px(6), ..area };
-                    round(dc, track, px(2), c.faint, true);
-                    let done = (track.right - track.left) * i32::from(percent) / 100;
-                    round(dc, RECT { right: track.left + done.max(px(4)), ..track }, px(2), c.accent, true);
-                    area.bottom -= px(8);
+                let area = RECT { left: r.left + px(20), right: r.right - px(20), ..r };
+                if let Row::File(icon, percent) = kind {
+                    file_entry(dc, p, RECT { right: area.right - px(28), ..area }, icon, &look.text, percent);
+                    text(dc, glyph::FORWARD, area, p.fonts.small_icon, c.muted, DT_RIGHT);
+                    return true;
                 }
                 let (label, value) = look.text.split_once('\t').unwrap_or((&look.text, ""));
                 let room = RECT { right: area.right - px(56), ..area };
@@ -725,7 +727,7 @@ pub fn draw_button(draw: &NMCUSTOMDRAW) -> bool {
                     Row::Link => px(28),
                     Row::Switch(_) => px(52),
                     Row::Choice(_) => px(30),
-                    Row::Info | Row::Progress(_) => 0,
+                    Row::Info | Row::File(..) => 0,
                 };
                 let value_area = RECT { right: area.right - taken, ..area };
                 text(dc, value, value_area, p.fonts.ui, c.muted, DT_RIGHT);
@@ -750,8 +752,17 @@ pub fn draw_button(draw: &NMCUSTOMDRAW) -> bool {
                         }
                     }
                     Row::Link => text(dc, glyph::FORWARD, area, p.fonts.small_icon, c.muted, DT_RIGHT),
-                    Row::Info | Row::Progress(_) => {}
+                    Row::Info | Row::File(..) => {}
                 }
+            }
+            Role::FileItem { icon, percent } => {
+                fill(dc, r, c.card);
+                if hot || down || focused {
+                    let shape = RECT { left: r.left + px(5), right: r.right - px(5), ..r };
+                    round(dc, shape, px(8), c.hover, true);
+                }
+                let area = RECT { left: r.left + px(12), right: r.right - px(16), ..r };
+                file_entry(dc, p, area, icon, &look.text, percent);
             }
             Role::MenuItem { icon, hint } => {
                 fill(dc, r, c.card);
@@ -850,9 +861,7 @@ pub fn paint_window(client: RECT, screen: HDC) {
         fill(dc, client, if s.section.is_empty() { c.page } else { c.canvas });
         fill(dc, RECT { bottom: s.strip_height, ..client }, c.strip);
         fill(dc, RECT { top: s.strip_height, bottom: bar_bottom, ..client }, c.bar);
-        let line = if s.loading { px(3) } else { 1 };
-        let line_color = if s.loading { c.accent } else { c.hover };
-        fill(dc, RECT { top: bar_bottom - line, bottom: bar_bottom, ..client }, line_color);
+        fill(dc, RECT { top: bar_bottom - 1, bottom: bar_bottom, ..client }, c.hover);
 
         let focus = GetFocus().0 as isize;
         // A field with a ring in the given colour, two pixels wide when typed in.
@@ -920,6 +929,30 @@ pub fn paint_dialog(dc: HDC, client: RECT, fields: &[RECT], typing: Option<usize
 }
 
 /// Background, border and separators of the drop-down menu.
+/// A file's kind in a tinted square, then its name over what is known about it (the two
+/// are split by a tab in `label`), and a bar while it is still arriving.
+fn file_entry(dc: HDC, p: &Paint, area: RECT, icon: &str, label: &str, percent: Option<u8>) {
+    let (c, px) = (p.palette, |v: i32| v * p.dpi / 96);
+    let middle = (area.top + area.bottom) / 2;
+    let square =
+        RECT { left: area.left, top: middle - px(18), right: area.left + px(36), bottom: middle + px(18) };
+    round(dc, square, px(8), c.tint, true);
+    text(dc, icon, square, p.fonts.icon, c.accent, DT_CENTER);
+    let (name, detail) = label.split_once('\t').unwrap_or((label, ""));
+    let left = square.right + px(12);
+    let lift = if percent.is_some() { px(4) } else { 0 };
+    let upper = RECT { left, right: area.right, top: middle - px(19) - lift, bottom: middle + px(1) - lift };
+    let lower = RECT { left, right: area.right, top: middle - px(1) - lift, bottom: middle + px(19) - lift };
+    text(dc, name, upper, p.fonts.ui, c.text, DT_LEFT | DT_END_ELLIPSIS);
+    text(dc, detail, lower, p.fonts.ui, c.muted, DT_LEFT | DT_END_ELLIPSIS);
+    if let Some(percent) = percent {
+        let track = RECT { left, right: area.right, top: middle + px(18), bottom: middle + px(22) };
+        round(dc, track, px(2), c.faint, true);
+        let done = (track.right - track.left) * i32::from(percent) / 100;
+        round(dc, RECT { right: track.left + done.max(px(4)), ..track }, px(2), c.accent, true);
+    }
+}
+
 pub fn paint_menu(dc: HDC, client: RECT, lines: &[i32]) {
     PAINT.with_borrow(|p| {
         let c = p.palette;
