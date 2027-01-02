@@ -11,7 +11,7 @@ use windows::{
         System::{Com::IStream, Registry::*},
         UI::{Controls::*, Input::KeyboardAndMouse::GetFocus},
     },
-    core::w,
+    core::{GUID, HSTRING, w},
 };
 
 /// Segoe MDL2 Assets code points, present on Windows 10 and 11.
@@ -276,6 +276,18 @@ pub fn set_icon(button: HWND, stream: Option<IStream>) {
         }
     });
     let _ = unsafe { InvalidateRect(Some(button), None, false) };
+}
+
+/// Writes the site icon a button shows to `path`, as a PNG. A button without one writes
+/// nothing.
+pub fn save_icon(button: HWND, path: &std::path::Path) {
+    // The GDI+ encoder for PNG.
+    const PNG: GUID = GUID::from_u128(0x557cf406_1a04_11d3_9a73_0000f81ef32e);
+    PAINT.with_borrow(|p| {
+        let Some(&bitmap) = p.icons.get(&(button.0 as isize)) else { return };
+        // SAFETY: a bitmap this map owns, and a name and an encoder that outlive the call.
+        let _ = unsafe { GdipSaveImageToFile(bitmap.cast(), &HSTRING::from(path), &PNG, std::ptr::null()) };
+    });
 }
 
 fn image(dc: HDC, bitmap: *mut GpBitmap, area: RECT) {
@@ -615,8 +627,19 @@ pub fn draw_button(draw: &NMCUSTOMDRAW) -> bool {
                 let circle =
                     RECT { left: x - px(24), top: r.top + px(10), right: x + px(24), bottom: r.top + px(58) };
                 round(dc, circle, px(24), c.field, true);
-                let initial: String = look.text.chars().take(1).flat_map(char::to_uppercase).collect();
-                text(dc, &initial, circle, p.fonts.field, c.muted, center);
+                if let Some(&bitmap) = p.icons.get(&(draw.hdr.hwndFrom.0 as isize)) {
+                    let middle = (circle.top + circle.bottom) / 2;
+                    let area = RECT {
+                        left: x - px(12),
+                        top: middle - px(12),
+                        right: x + px(12),
+                        bottom: middle + px(12),
+                    };
+                    image(dc, bitmap, area);
+                } else {
+                    let initial: String = look.text.chars().take(1).flat_map(char::to_uppercase).collect();
+                    text(dc, &initial, circle, p.fonts.field, c.muted, center);
+                }
                 let label =
                     RECT { left: r.left + px(6), top: circle.bottom + px(6), right: r.right - px(6), ..r };
                 text(dc, &look.text, label, p.fonts.ui, c.text, DT_CENTER | DT_END_ELLIPSIS);

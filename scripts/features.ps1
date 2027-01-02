@@ -608,7 +608,7 @@ Section 'keys' {
     Check ((Named 'Zoom *Reset').Count -eq 1) 'Ctrl+plus zooms'
     Keys '^0'
     Check ((Named 'Zoom *Reset').Count -eq 0) 'Ctrl+0 resets the zoom'
-    # F11 covers the screen, taskbar included, and keeps the toolbar.
+    # F11 covers the screen, taskbar included, with nothing but the page.
     function Covers-Screen {
         $r = New-Object U+RECT
         [U]::GetWindowRect($script:window, [ref]$r) | Out-Null
@@ -620,9 +620,13 @@ Section 'keys' {
     Keys '{F11}'
     Check (Covers-Screen) 'F11 fills the screen'
     Check (-not (On-Top)) 'and does not stay above other programs'
+    Check ((Named 'Reload').Count -eq 0 -and (Named 'Close').Count -eq 0 -and (Named 'New tab').Count -eq 0) 'and shows no tabs or toolbar'
     Capture 'fullscreen'
     Keys '{F11}'
-    Check (-not (Covers-Screen)) 'F11 again leaves full screen'
+    Check (-not (Covers-Screen) -and (Named 'Reload').Count -eq 1) 'F11 again leaves full screen'
+    Keys '{F11}'
+    Keys '^l'
+    Check (-not (Covers-Screen) -and (Named 'Reload').Count -eq 1) 'Ctrl+L leaves full screen to type an address'
     # Full screen asked for by a page, as a video player does.
     Go "$base/video.html"
     Click 500 400
@@ -638,10 +642,24 @@ Section 'keys' {
     Keys '^t'
     Check (-not (Covers-Screen) -and (Named 'Reload').Count -eq 1) 'a new tab leaves the full screen'
     Keys '^w'
+    # The window buttons, clicked with the mouse.
+    Add-Type -Namespace W -Name Win -MemberDefinition '[System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool IsZoomed(System.IntPtr w); [System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool IsIconic(System.IntPtr w); [System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool ShowWindow(System.IntPtr w, int how);'
+    function Click-Named($name) { $at = Center (Named $name)[0].Handle; Click $at[0] $at[1] }
+    $was = [W.Win]::IsZoomed($script:window)
+    Click-Named $(if ($was) { 'Restore' } else { 'Maximize' })
+    Check ([W.Win]::IsZoomed($script:window) -ne $was) 'the maximize button changes the window size'
+    Click-Named $(if ($was) { 'Maximize' } else { 'Restore' })
+    Check ([W.Win]::IsZoomed($script:window) -eq $was) 'and changes it back'
+    Click-Named 'Minimize'
+    Check ([W.Win]::IsIconic($script:window)) 'the minimize button minimizes'
+    [W.Win]::ShowWindow($script:window, 9) | Out-Null
+    Start-Sleep -Seconds 2
     Keys '^+{DELETE}'
     $dialog = Dialog 'Clear cookies and cache'
     Check ($dialog -ne [IntPtr]::Zero) 'Ctrl+Shift+Delete asks to clear'
     if ($dialog -ne [IntPtr]::Zero) { Answer $dialog 7 }
+    $at = Center (Named 'Close')[0].Handle; Click $at[0] $at[1]
+    Check ($script:p.WaitForExit(10000)) 'the close button closes the window'
 }
 
 Section 'history' {
@@ -682,6 +700,12 @@ Section 'bookmarks' {
     Menu-On 'Changed' 'Remove'
     Check ((Named 'Changed').Count -eq 0 -and (Read-Data 'bookmarks.txt') -notlike '*tile.example*') 'a shortcut can be removed'
     Capture 'newtab-shortcuts'
+    Go "$base/page.html"
+    Keys '^d'
+    Fill '{ENTER}'
+    Check (Test-Path "$env:HABROW_DATA_DIR/icons/127.0.0.1.png") 'the icon of a shortcut''s site is kept'
+    Keys '^t'
+    Capture 'shortcut-icons'
     Go "$base/secret.html"
     Keys '^d'
     Check ((Own-Dialog) -ne [IntPtr]::Zero) 'Ctrl+D asks for a name'

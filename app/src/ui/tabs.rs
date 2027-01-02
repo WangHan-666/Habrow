@@ -243,6 +243,13 @@ impl App {
     }
 
     pub(super) fn focus_address(&self) {
+        if window::filling(self.window) {
+            // SAFETY: a message to our own window, which lives as long as the state.
+            unsafe {
+                let command = WPARAM(LEAVE_FULLSCREEN as usize);
+                let _ = PostMessageW(Some(self.window), WM_COMMAND, command, LPARAM(0));
+            }
+        }
         unsafe {
             let _ = SetFocus(Some(self.address));
             SendMessageW(self.address, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));

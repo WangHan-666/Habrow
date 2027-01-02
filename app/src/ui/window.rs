@@ -39,7 +39,10 @@ impl App {
         }
         let (width, height) = (area.right, area.bottom);
         let px = |v| self.scale(v);
-        let (strip, bar) = (px(STRIP), px(BAR));
+        // In full screen there is no strip and no toolbar: what the tab shows starts at the
+        // top. A page that asked for full screen goes further, see below.
+        let filled = filling(self.window);
+        let (strip, bar) = if filled { (0, 0) } else { (px(STRIP), px(BAR)) };
         let place = |control: HWND, x: i32, y: i32, w: i32, h: i32| {
             let _ = unsafe { MoveWindow(control, x, y, w.max(0), h.max(0), true) };
         };
@@ -51,11 +54,11 @@ impl App {
         };
         let bar_controls = [self.new_tab, self.address, self.shield, self.downloads, self.menu];
         for &control in self.captions.iter().chain(&self.tools).chain(&bar_controls) {
-            show(control, !full);
+            show(control, !full && !filled);
         }
         for tab in &self.tabs {
-            show(tab.button, !full);
-            show(tab.close, !full);
+            show(tab.button, !full && !filled);
+            show(tab.close, !full && !filled);
         }
         if full {
             for &control in self.tiles.iter().chain([&self.add_tile, &self.search, &self.zoom_chip]) {
@@ -72,7 +75,8 @@ impl App {
 
         let caption = px(CAPTION_WIDTH);
         for (i, button) in self.captions.iter().enumerate() {
-            place(*button, width - caption * (3 - i as i32), 0, caption, px(32));
+            // As tall as the strip, so that what lights up under the mouse has no gap below.
+            place(*button, width - caption * (3 - i as i32), 0, caption, px(STRIP));
         }
         // Tabs shrink to fit, leaving room for "+" and a strip to drag the window by.
         let pinned = self.tabs.iter().filter(|t| t.pinned).count() as i32;
@@ -86,7 +90,7 @@ impl App {
         let tall = strip - top;
         let mut x = px(8);
         for tab in &self.tabs {
-            let _ = unsafe { ShowWindow(tab.close, if tab.pinned { SW_HIDE } else { SW_SHOW }) };
+            let _ = unsafe { ShowWindow(tab.close, if tab.pinned || filled { SW_HIDE } else { SW_SHOW }) };
             if tab.pinned {
                 place(tab.button, x, top, pinned_width, tall);
                 x += pinned_width;
@@ -124,7 +128,7 @@ impl App {
         let chip = if zoomed { px(56) } else { 0 };
         place(self.address, start, pill.top + px(7), pill.right - chip - start - px(16), px(20));
         place(self.zoom_chip, pill.right - chip - px(10), pill.top + px(5), chip, px(24));
-        let _ = unsafe { ShowWindow(self.zoom_chip, if zoomed { SW_SHOW } else { SW_HIDE }) };
+        let _ = unsafe { ShowWindow(self.zoom_chip, if zoomed && !filled { SW_SHOW } else { SW_HIDE }) };
         place(self.shield, pill.right + px(4), pill.top + px(1), px(32), px(32));
 
         let top = strip + bar;
@@ -187,8 +191,8 @@ impl App {
                 RECT { left: left + px(2), top: top + px(20), right: left + card, bottom: top + px(52) };
             p.scene.strip_height = strip;
             p.scene.bar_height = bar;
-            p.scene.pill = pill;
-            p.scene.private = if badge == 0 {
+            p.scene.pill = if filled { RECT::default() } else { pill };
+            p.scene.private = if badge == 0 || filled {
                 RECT::default()
             } else {
                 let right = menu_left - size - px(8);
@@ -631,6 +635,13 @@ impl App {
             unsafe { SendMessageW(edit, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1))) };
         }
     }
+}
+
+/// Whether the window is in full screen: without its frame, see `toggle_fullscreen`.
+pub(super) fn filling(window: HWND) -> bool {
+    // SAFETY: reads the style of our own window.
+    let style = unsafe { GetWindowLongPtrW(window, GWL_STYLE) } as u32;
+    style & WS_OVERLAPPEDWINDOW.0 == 0
 }
 
 thread_local! {

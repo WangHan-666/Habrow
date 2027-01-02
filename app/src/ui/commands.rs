@@ -4,6 +4,7 @@ use super::{
     permissions::{PERMISSION_FORGET_ALL, PERMISSION_FORGET_SITE},
     *,
 };
+use windows::Win32::UI::Shell::SHCreateMemStream;
 
 /// Posted by `actions::ask_open`: a file that may contain programs is to be opened, which
 /// asks first. A command, so that the question is asked while the state is not borrowed.
@@ -301,6 +302,7 @@ impl App {
     pub(super) fn build_tiles(&mut self) {
         for tile in self.tiles.drain(..) {
             tips::remove(tile);
+            theme::set_icon(tile, None);
             PAINT.with_borrow_mut(|p| p.looks.remove(&(tile.0 as isize)));
             let _ = unsafe { DestroyWindow(tile) };
         }
@@ -313,7 +315,48 @@ impl App {
             self.tiles.push(tile);
         }
         self.look(self.add_tile, Role::AddTile, "Add shortcut", "Add shortcut");
+        self.tile_icons();
         self.layout();
+    }
+
+    /// Gives each shortcut the icon of its site. Icons are kept on disk for the sites of
+    /// shortcuts only, so that the folder says nothing about other pages that were visited.
+    /// They come from the pages as they are opened; no icon is asked for from elsewhere.
+    pub(super) fn tile_icons(&self) {
+        let folder = self.data_dir.join("icons");
+        let file = |url: &str| {
+            let host = browser_core::adblock::site_host(url)?;
+            let name: String = host
+                .trim_start_matches("www.")
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '_' })
+                .collect();
+            Some(folder.join(format!("{name}.png")))
+        };
+        let pages = self.bookmarks.bar_pages();
+        let wanted: Vec<_> = pages.iter().filter_map(|(url, _)| file(url)).collect();
+        if !self.private {
+            // A failure costs an icon, and the letter is shown in its place.
+            let _ = std::fs::create_dir_all(&folder);
+            for tab in &self.tabs {
+                if let Some(path) = file(&tab.page.borrow().url).filter(|p| wanted.contains(p)) {
+                    theme::save_icon(tab.button, &path);
+                }
+            }
+            // Of a shortcut that is gone, nothing stays.
+            for entry in std::fs::read_dir(&folder).into_iter().flatten().flatten() {
+                if !wanted.contains(&entry.path()) {
+                    let _ = std::fs::remove_file(entry.path());
+                }
+            }
+        }
+        for (&tile, (url, _)) in self.tiles.iter().zip(&pages) {
+            // Read whole into memory, so that the file can be written again.
+            let stream = file(url)
+                .and_then(|path| std::fs::read(path).ok())
+                .and_then(|bytes| unsafe { SHCreateMemStream(Some(&bytes)) });
+            theme::set_icon(tile, stream);
+        }
     }
 
     pub(super) fn engine_ready(&mut self) {
@@ -384,7 +427,22 @@ pub(super) fn run_command(window: HWND, id: u16, control: HWND) {
         CLEAR_SITE_DATA => confirm_clear(window),
         // A dialog: it must not open while the window's state is borrowed.
         session::STARTUP_ADD => session::add_startup_page(window),
-        FULLSCREEN => window::toggle_fullscreen(window),
+        FULLSCREEN => {
+            window::toggle_fullscreen(window);
+            with(|app| {
+                app.layout();
+                app.focus_page();
+            });
+        }
+        LEAVE_FULLSCREEN => {
+            if window::filling(window) {
+                window::toggle_fullscreen(window);
+                with(|app| {
+                    app.layout();
+                    app.focus_address();
+                });
+            }
+        }
         SYNC_FULLSCREEN => media::sync_fullscreen(window),
         // The keyboard alternative to dragging a tab out.
         TAB_DETACH => {

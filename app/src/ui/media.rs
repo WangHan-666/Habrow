@@ -171,10 +171,7 @@ pub fn set_fullscreen(tab: u64, on: bool) {
 pub(super) fn sync_fullscreen(window: HWND) {
     let shown = with(|app| app.tabs.get(app.active).map(|t| t.id)).flatten();
     let wanted = shown.is_some_and(is_fullscreen);
-    // SAFETY: reads the style of our own window.
-    let style = unsafe { GetWindowLongPtrW(window, GWL_STYLE) } as u32;
-    // Full screen is the window without its frame, see `toggle_fullscreen`.
-    let filling = style & WS_OVERLAPPEDWINDOW.0 == 0;
+    let filling = window::filling(window);
     if wanted && !filling {
         FOR_PAGE.set(true);
         window::toggle_fullscreen(window);

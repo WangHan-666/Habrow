@@ -112,6 +112,8 @@ const HARD_RELOAD: u16 = 212;
 const FULLSCREEN: u16 = 213;
 /// Posted when another tab comes to the front, see `media::sync_fullscreen`.
 const SYNC_FULLSCREEN: u16 = 216;
+/// Posted when the address bar is to be typed in, which full screen hides.
+const LEAVE_FULLSCREEN: u16 = 217;
 const REOPEN_TAB: u16 = 214;
 
 const TAB_RELOAD: u16 = 160;
@@ -458,6 +460,7 @@ pub fn set_favicon(tab: u64, stream: Option<IStream>) {
         if let Some(t) = app.tabs.iter().find(|t| t.id == tab) {
             theme::set_icon(t.button, stream);
         }
+        app.tile_icons();
     });
 }
 
