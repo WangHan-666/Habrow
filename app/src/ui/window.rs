@@ -657,7 +657,9 @@ pub(super) fn toggle_fullscreen(window: HWND) {
             let flags = SWP_FRAMECHANGED | SWP_NOOWNERZORDER;
             let _ = SetWindowPos(
                 window,
-                Some(HWND_TOPMOST),
+                // Not topmost: Alt+Tab must be able to bring another program in front. The
+                // taskbar makes way by itself for a window in front that covers the screen.
+                Some(HWND_TOP),
                 r.left,
                 r.top,
                 r.right - r.left,
@@ -667,7 +669,7 @@ pub(super) fn toggle_fullscreen(window: HWND) {
         } else {
             let _ = SetWindowLongPtrW(window, GWL_STYLE, (style | WS_OVERLAPPEDWINDOW.0) as isize);
             let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER;
-            let _ = SetWindowPos(window, Some(HWND_NOTOPMOST), 0, 0, 0, 0, flags);
+            let _ = SetWindowPos(window, None, 0, 0, 0, 0, flags | SWP_NOZORDER);
             if let Some(before) = BEFORE_FULL_SCREEN.with(|kept| kept.take()) {
                 let _ = SetWindowPlacement(window, &before);
             } else {

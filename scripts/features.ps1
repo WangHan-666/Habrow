@@ -615,8 +615,11 @@ Section 'keys' {
         $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
         $r.Left -eq $b.Left -and $r.Top -eq $b.Top -and $r.Right -eq $b.Right -and $r.Bottom -eq $b.Bottom
     }
+    Add-Type -Namespace W -Name Ex -MemberDefinition '[System.Runtime.InteropServices.DllImport("user32.dll", EntryPoint="GetWindowLongPtrW")] public static extern System.IntPtr Style(System.IntPtr w, int i);'
+    function On-Top { ([W.Ex]::Style($script:window, -20).ToInt64() -band 8) -ne 0 }
     Keys '{F11}'
     Check (Covers-Screen) 'F11 fills the screen'
+    Check (-not (On-Top)) 'and does not stay above other programs'
     Capture 'fullscreen'
     Keys '{F11}'
     Check (-not (Covers-Screen)) 'F11 again leaves full screen'
@@ -625,6 +628,7 @@ Section 'keys' {
     Click 500 400
     Start-Sleep -Seconds 2
     Check (Covers-Screen) 'a page in full screen fills the screen'
+    Check (-not (On-Top)) 'and lets another program come in front'
     Check ((Named 'Reload').Count -eq 0 -and (Named 'Close').Count -eq 0 -and (Named 'New tab').Count -eq 0) 'and nothing else shows'
     Capture 'page-fullscreen'
     Keys '{ESC}'
