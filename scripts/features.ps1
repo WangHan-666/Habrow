@@ -640,7 +640,10 @@ Section 'keys' {
     Click 500 400
     Start-Sleep -Seconds 2
     Keys '^t'
-    Check (-not (Covers-Screen) -and (Named 'Reload').Count -eq 1) 'a new tab leaves the full screen'
+    Start-Sleep -Seconds 2
+    $r = New-Object U+RECT
+    [U]::GetWindowRect($script:window, [ref]$r) | Out-Null
+    Check (-not (Covers-Screen) -and (Named 'Reload').Count -eq 1) "a new tab leaves the full screen (window $($r.Left),$($r.Top),$($r.Right),$($r.Bottom); tabs $((Named 'New tab').Count), reload $((Named 'Reload').Count))"
     Keys '^w'
     # The window buttons, clicked with the mouse.
     Add-Type -Namespace W -Name Win -MemberDefinition '[System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool IsZoomed(System.IntPtr w); [System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool IsIconic(System.IntPtr w); [System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool ShowWindow(System.IntPtr w, int how);'

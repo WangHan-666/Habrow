@@ -680,7 +680,7 @@ pub(super) fn toggle_fullscreen(window: HWND) {
         } else {
             let _ = SetWindowLongPtrW(window, GWL_STYLE, (style | WS_OVERLAPPEDWINDOW.0) as isize);
             let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER;
-            let _ = SetWindowPos(window, None, 0, 0, 0, 0, flags | SWP_NOZORDER);
+            let _ = SetWindowPos(window, None, 0, 0, 0, 0, flags | SWP_NOZORDER | SWP_FRAMECHANGED);
             if let Some(before) = BEFORE_FULL_SCREEN.with(|kept| kept.take()) {
                 let _ = SetWindowPlacement(window, &before);
             } else {

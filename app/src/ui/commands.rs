@@ -443,7 +443,11 @@ pub(super) fn run_command(window: HWND, id: u16, control: HWND) {
                 });
             }
         }
-        SYNC_FULLSCREEN => media::sync_fullscreen(window),
+        SYNC_FULLSCREEN => {
+            media::sync_fullscreen(window);
+            // The window may come out of full screen at the size it had, which says nothing.
+            with(|app| app.layout());
+        }
         // The keyboard alternative to dragging a tab out.
         TAB_DETACH => {
             let mut at = below(control);
