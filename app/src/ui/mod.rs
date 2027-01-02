@@ -552,6 +552,8 @@ pub fn run() -> Result<()> {
             lpfnWndProc: Some(window_proc),
             hInstance: instance,
             hCursor: LoadCursorW(None, IDC_ARROW)?,
+            // Number 1 is the program's icon, see build.rs.
+            hIcon: LoadIconW(Some(instance), PCWSTR(1 as *const u16)).unwrap_or_default(),
             lpszClassName: w!("HabrowWindow"),
             ..Default::default()
         };

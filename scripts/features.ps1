@@ -757,6 +757,10 @@ Section 'site' {
     Keys '^t'
     Check ((Named 'New tab').Count -eq 0 -and (Window-Text) -eq 'Light site') 'Ctrl+T does nothing there'
     Capture 'app-window'
+    Add-Type -AssemblyName System.Drawing
+    $own = [System.Drawing.Icon]::ExtractAssociatedIcon($script:p.Path).ToBitmap()
+    $dot = $own.GetPixel([int]($own.Width / 2), 3)
+    Check ($dot.B -gt 150 -and $dot.R -lt 130 -and $dot.G -lt 60) "habrow.exe carries its own icon (colour $($dot.R),$($dot.G),$($dot.B))"
     Close-Browser
 }
 
