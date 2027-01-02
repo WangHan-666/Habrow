@@ -380,8 +380,10 @@ pub(super) extern "system" fn window_proc(
             let top = params.rgrc[0].top;
             let result = unsafe { DefWindowProcW(window, message, wparam, lparam) };
             let zoomed = unsafe { IsZoomed(window) }.as_bool();
-            // A maximized window hangs over the screen edge by the border size.
-            params.rgrc[0].top = top + if zoomed { frame_height(window) } else { 0 };
+            // A maximized window hangs over the screen edge by the border size. In full screen
+            // it is exactly the screen, even when it was maximized before.
+            let hangs_over = zoomed && !filling(window);
+            params.rgrc[0].top = top + if hangs_over { frame_height(window) } else { 0 };
             return result;
         }
         WM_LBUTTONDOWN | WM_NCLBUTTONDOWN => {

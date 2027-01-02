@@ -622,6 +622,12 @@ Section 'keys' {
     Check (-not (On-Top)) 'and does not stay above other programs'
     Check ((Named 'Reload').Count -eq 0 -and (Named 'Close').Count -eq 0 -and (Named 'New tab').Count -eq 0) 'and shows no tabs or toolbar'
     Capture 'fullscreen'
+    $dot = New-Object System.Drawing.Bitmap 1, 1
+    $graphics = [System.Drawing.Graphics]::FromImage($dot)
+    $graphics.CopyFromScreen(600, 2, 0, 0, $dot.Size)
+    $pixel = $dot.GetPixel(0, 0)
+    Check ($pixel.R -eq 255 -and $pixel.G -eq 255 -and $pixel.B -eq 255) "and the page starts at the very top of the screen (colour $($pixel.R),$($pixel.G),$($pixel.B))"
+    $graphics.Dispose(); $dot.Dispose()
     Keys '{F11}'
     Check (-not (Covers-Screen) -and (Named 'Reload').Count -eq 1) 'F11 again leaves full screen'
     Keys '{F11}'
