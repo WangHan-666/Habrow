@@ -15,6 +15,7 @@ mod menu;
 mod pages;
 mod permissions;
 mod session;
+mod site;
 pub(crate) mod store;
 mod suggest;
 mod tabs;
@@ -115,6 +116,8 @@ const FULLSCREEN: u16 = 213;
 const SYNC_FULLSCREEN: u16 = 216;
 /// Posted when the address bar is to be typed in, which full screen hides.
 const LEAVE_FULLSCREEN: u16 = 217;
+const SITE_DARK: u16 = 218;
+const SITE_APP: u16 = 219;
 const REOPEN_TAB: u16 = 214;
 
 const TAB_RELOAD: u16 = 160;
@@ -215,6 +218,8 @@ struct Tab {
     opened_by_script: bool,
     /// Zero until the page is zoomed.
     zoom: f64,
+    /// Whether the page was told to darken itself.
+    dark: bool,
 }
 
 struct App {
@@ -271,6 +276,8 @@ struct App {
     session_dirty: bool,
     /// When the session was last written, or last tried. It is not written more often.
     session_saved: Instant,
+    /// Hosts whose pages are forced dark.
+    dark_sites: std::collections::BTreeSet<String>,
 }
 
 thread_local! {
@@ -394,6 +401,7 @@ pub fn controller_ready(tab: u64, controller: ICoreWebView2Controller) {
                 }
                 tab.view = Some(view);
                 tab.controller = Some(controller);
+                app.apply_dark();
                 app.layout();
                 if app.active == index {
                     app.focus_page();
@@ -409,13 +417,19 @@ pub fn controller_ready(tab: u64, controller: ICoreWebView2Controller) {
 }
 
 pub fn refresh() {
-    with(App::refresh);
+    with(|app| {
+        app.apply_dark();
+        app.refresh();
+    });
 }
 
 pub fn set_loading(tab: u64, loading: bool) {
     with(|app| {
         if let Some(t) = app.tabs.iter_mut().find(|t| t.id == tab) {
             t.loading = loading;
+        }
+        if !loading {
+            app.apply_dark();
         }
         app.refresh();
     });
@@ -434,6 +448,26 @@ pub fn set_title(tab: u64, title: String) {
             app.refresh();
         }
     });
+}
+
+/// A link from an app window that asks for a tab goes to a browser window, which has them.
+/// A window with a size of its own, such as a sign-in, stays: its page waits for it.
+pub fn opened_in_browser(args: &ICoreWebView2NewWindowRequestedEventArgs) -> bool {
+    if site::app_url().is_none() {
+        return false;
+    }
+    // SAFETY: the arguments of the event that is being handled, and valid out pointers.
+    unsafe {
+        let mut sized = Default::default();
+        let read = args.WindowFeatures().and_then(|f| f.HasSize(&mut sized));
+        let mut uri = windows::core::PWSTR::null();
+        if read.is_err() || sized.as_bool() || args.Uri(&mut uri).is_err() {
+            return false;
+        }
+        let address = uri.to_string().unwrap_or_default();
+        CoTaskMemFree(Some(uri.0.cast()));
+        settings::is_page_url(&address) && site::start(&address)
+    }
 }
 
 pub fn open_popup(args: ICoreWebView2NewWindowRequestedEventArgs, deferral: ICoreWebView2Deferral) {
@@ -606,6 +640,7 @@ pub fn run() -> Result<()> {
             closed: Vec::new(),
             session_dirty: false,
             session_saved: Instant::now(),
+            dark_sites: site::load_dark(&data_dir),
         };
         app.set_edit_fonts();
         for (edit, hint) in [(app.address, w!("Search or type a URL")), (app.search, w!("Search the web"))] {
@@ -637,10 +672,13 @@ pub fn run() -> Result<()> {
             std::env::args().skip(1).find_map(|a| drag::place(window, a.strip_prefix("--at=")?)).is_some();
         // The window is visible before WebView2 or the filter lists are loaded.
         let _ = ShowWindow(window, if placed { SW_SHOWNORMAL } else { SW_SHOWDEFAULT });
-        let start = std::env::args()
-            .skip(1)
-            .find(|a| !a.starts_with("--"))
-            .and_then(|a| omnibox::resolve(&a, search_engine.template()));
+        site::set_window_icon(window, &data_dir);
+        let start = site::app_url().map(str::to_string).or_else(|| {
+            std::env::args()
+                .skip(1)
+                .find(|a| !a.starts_with("--"))
+                .and_then(|a| omnibox::resolve(&a, search_engine.template()))
+        });
         // A private window, one made for a tab dragged out of another window and one opened
         // with an address start empty. Any other puts back what was open before.
         let fresh = private || start.is_some() || std::env::args().skip(1).any(|a| a == "--new-window");

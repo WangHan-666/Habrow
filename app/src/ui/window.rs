@@ -41,7 +41,8 @@ impl App {
         let px = |v| self.scale(v);
         // In full screen there is no strip and no toolbar: what the tab shows starts at the
         // top. A page that asked for full screen goes further, see below.
-        let filled = filling(self.window);
+        // An app window never has them.
+        let filled = filling(self.window) || site::app_url().is_some();
         let (strip, bar) = if filled { (0, 0) } else { (px(STRIP), px(BAR)) };
         let place = |control: HWND, x: i32, y: i32, w: i32, h: i32| {
             let _ = unsafe { MoveWindow(control, x, y, w.max(0), h.max(0), true) };
@@ -288,6 +289,13 @@ impl App {
             self.look(tab.button, role, &tab.title, &tab.title);
             self.look(tab.close, Role::TabClose { active, divider }, glyph::CLOSE, "Close tab");
         }
+        // The title bar of an app window is Windows' own, and says what the page is.
+        if site::app_url().is_some() {
+            let title = self.tabs.get(self.active).map(|t| t.title.clone()).unwrap_or_default();
+            if self.window_text(self.window) != title {
+                let _ = unsafe { SetWindowTextW(self.window, &HSTRING::from(title)) };
+            }
+        }
         let percent = format!("{:.0}%", self.zoom() * 100.0);
         self.look(self.zoom_chip, Role::Chip, &percent, &format!("Zoom {percent}. Reset"));
         let zoomed = unsafe { IsZoomed(self.window) }.as_bool();
@@ -374,7 +382,7 @@ pub(super) extern "system" fn window_proc(
 ) -> LRESULT {
     match message {
         // Removes the title bar, so tabs can live there, but keeps the resize borders.
-        WM_NCCALCSIZE if wparam.0 != 0 => {
+        WM_NCCALCSIZE if wparam.0 != 0 && site::app_url().is_none() => {
             // SAFETY: with a nonzero wparam, lparam points to NCCALCSIZE_PARAMS.
             let params = unsafe { &mut *(lparam.0 as *mut NCCALCSIZE_PARAMS) };
             let top = params.rgrc[0].top;
@@ -390,7 +398,7 @@ pub(super) extern "system" fn window_proc(
             click_outside(window);
             return unsafe { DefWindowProcW(window, message, wparam, lparam) };
         }
-        WM_NCHITTEST => {
+        WM_NCHITTEST if site::app_url().is_none() => {
             let hit = unsafe { DefWindowProcW(window, message, wparam, lparam) };
             if hit.0 != HTCLIENT as isize {
                 return hit;

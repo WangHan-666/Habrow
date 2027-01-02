@@ -102,7 +102,8 @@ impl App {
     /// [`SAVE_INTERVAL`] and only after a change; with it, now, as when the window closes
     /// and nothing may be lost. A private window never writes one.
     pub(super) fn flush_session(&mut self, force: bool) {
-        if self.private || HANDED_OVER.get() {
+        // An app window is not a browser window to put back.
+        if self.private || site::app_url().is_some() || HANDED_OVER.get() {
             return;
         }
         if !force && (!self.session_dirty || self.session_saved.elapsed() < SAVE_INTERVAL) {

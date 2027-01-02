@@ -404,7 +404,9 @@ pub fn attach(
             &NewWindowRequestedEventHandler::create(Box::new(move |_, args| {
                 let Some(args) = args else { return Ok(()) };
                 // Popups without a click or key press are dropped.
-                if flag(|v| args.IsUserInitiated(v)) {
+                if flag(|v| args.IsUserInitiated(v)) && ui::opened_in_browser(&args) {
+                    args.SetHandled(true)?;
+                } else if flag(|v| args.IsUserInitiated(v)) {
                     ui::open_popup(args.clone(), args.GetDeferral()?);
                 } else {
                     args.SetHandled(true)?;

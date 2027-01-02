@@ -14,3 +14,4 @@ pub mod session;
 pub mod settings;
 pub mod suggest;
 pub mod tabs;
+pub mod webapp;

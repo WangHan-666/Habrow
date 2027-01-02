@@ -117,6 +117,8 @@ impl App {
                 }
             }
             NEW_TAB => self.new_tab(String::new(), None),
+            SITE_DARK => self.toggle_dark(),
+            SITE_APP => self.open_as_app(),
             CLOSE_TAB => self.close_tab(self.active),
             DOWNLOADS | SHOW_DOWNLOADS => self.open_settings(DOWNLOADS_SECTION),
             HISTORY => self.open_settings(HISTORY_SECTION),
@@ -389,6 +391,14 @@ fn read_allowlist(data_dir: &std::path::Path) -> Vec<String> {
 /// Window and menu commands start modal loops or send messages back to us, so
 /// they run while the browser state is not borrowed.
 pub(super) fn run_command(window: HWND, id: u16, control: HWND) {
+    // An app window has no tabs, toolbar or settings to go to.
+    if site::app_url().is_some()
+        && (matches!(id, NEW_TAB | REOPEN_TAB | FOCUS_ADDRESS | HISTORY | DOWNLOADS | SHOW_DOWNLOADS)
+            || matches!(id, ADD_SHORTCUT | SETTINGS | SHOW_KEYS)
+            || id >= SECTION)
+    {
+        return;
+    }
     match id {
         MINIMIZE => {
             let _ = unsafe { ShowWindow(window, SW_MINIMIZE) };
@@ -465,7 +475,8 @@ pub(super) fn run_command(window: HWND, id: u16, control: HWND) {
                 return;
             }
             if let Some(anchor) = with(|app| app.menu) {
-                menu::show(window, below(anchor), true, HWND::default(), &main_menu());
+                let site = with(|app| app.dark_here().map(|dark| (dark, app.private))).flatten();
+                menu::show(window, below(anchor), true, HWND::default(), &main_menu(site));
             }
         }
         DOWNLOADS if !control.is_invalid() && with(|app| app.downloads == control) == Some(true) => {
@@ -519,9 +530,11 @@ pub(super) fn run_command(window: HWND, id: u16, control: HWND) {
     }
 }
 
-fn main_menu() -> Vec<menu::Entry> {
+/// `site` is there when a web page is in front: whether it is forced dark, and whether the
+/// window is private.
+fn main_menu(site: Option<(bool, bool)>) -> Vec<menu::Entry> {
     use menu::{Entry::Line, item};
-    vec![
+    let mut entries = vec![
         item(NEW_TAB, glyph::ADD, "New tab", "Ctrl+T"),
         item(NEW_PRIVATE, glyph::PRIVATE, "New private window", "Ctrl+Shift+N"),
         Line,
@@ -541,7 +554,18 @@ fn main_menu() -> Vec<menu::Entry> {
         item(SHOW_KEYS, glyph::KEYBOARD, "Keyboard shortcuts", ""),
         Line,
         item(QUIT, glyph::CLOSE, "Exit", ""),
-    ]
+    ];
+    if let Some((dark, private)) = site {
+        // After the zoom entries, which are about the page as well.
+        let at = entries.len() - 7;
+        let label = if dark { "Turn off forced dark mode" } else { "Force dark mode on this site" };
+        entries.insert(at, item(SITE_DARK, glyph::FIT, label, ""));
+        // A shortcut on the desktop would be a record of where a private window has been.
+        if !private {
+            entries.insert(at + 1, item(SITE_APP, glyph::OPEN, "Open this site as an app", ""));
+        }
+    }
+    entries
 }
 
 thread_local! {

@@ -703,6 +703,54 @@ Section 'keys' {
     Check ($script:p.WaitForExit(10000)) 'the close button closes the window'
 }
 
+Section 'site' {
+    function Brightness {
+        $dot = New-Object System.Drawing.Bitmap 1, 1
+        $graphics = [System.Drawing.Graphics]::FromImage($dot)
+        $graphics.CopyFromScreen(600, 500, 0, 0, $dot.Size)
+        $value = $dot.GetPixel(0, 0).GetBrightness()
+        $graphics.Dispose(); $dot.Dispose()
+        $value
+    }
+    function Choose-Main($label) { Press (Named 'Settings and more')[0].Handle; Choose $label; Start-Sleep -Seconds 2 }
+    Set-Content "$site/light.html" '<title>Light site</title><link rel="icon" href="icon.png"><body style="background:white">'
+    Start-Browser "$base/light.html"
+    Check ((Brightness) -gt 0.9) 'the light page starts light'
+    Choose-Main 'Force dark mode on this site'
+    Check ((Brightness) -lt 0.4) "forced dark mode darkens it (brightness $(Brightness))"
+    Check ((Read-Data 'dark-sites.txt') -like '*127.0.0.1*') 'and the choice is kept'
+    Capture 'forced-dark'
+    Keys '{F5}'
+    Check ((Brightness) -lt 0.4) "it stays dark after a reload (brightness $(Brightness))"
+    Choose-Main 'Turn off forced dark mode'
+    Check ((Brightness) -gt 0.9) "and turns light again (brightness $(Brightness))"
+
+    $desktop = [Environment]::GetFolderPath('Desktop')
+    $link = Join-Path $desktop 'Light site.lnk'
+    Remove-Item $link -ErrorAction SilentlyContinue
+    $before = @(Get-Process habrow).Id
+    Choose-Main 'Open this site as an app'
+    Start-Sleep -Seconds 8
+    Check (Test-Path $link) 'a shortcut is put on the desktop'
+    if (Test-Path $link) {
+        $made = (New-Object -ComObject WScript.Shell).CreateShortcut($link)
+        Check ($made.Arguments -eq "--app=$base/light.html" -and $made.IconLocation -like '*.ico,0') "it opens the site as an app, with its icon ($($made.Arguments) $($made.IconLocation))"
+        Remove-Item $link
+    }
+    $opened = @(Get-Process habrow | Where-Object { $before -notcontains $_.Id })
+    Check ($opened.Count -eq 1) 'and the app window opens'
+    $opened | Stop-Process
+    Close-Browser
+
+    Start-Browser "--app=$base/light.html"
+    Check ((Named 'Reload').Count -eq 0 -and (Named 'New tab').Count -eq 0) 'an app window has no tabs or toolbar'
+    Check ((Title $script:p) -eq 'Light site') "its title is the page's ($(Title $script:p))"
+    Keys '^t'
+    Check ((Named 'Light site').Count -le 1 -and (Title $script:p) -eq 'Light site') 'Ctrl+T does nothing there'
+    Capture 'app-window'
+    Close-Browser
+}
+
 Section 'history' {
     $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
     Set-Content "$env:HABROW_DATA_DIR/history.txt" @(
