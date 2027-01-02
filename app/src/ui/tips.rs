@@ -68,8 +68,16 @@ pub fn remove(control: HWND) {
     send(TTM_DELTOOLW, control);
 }
 
+/// Asks for the text of the tip on screen again.
+pub fn update() {
+    let tip = HWND(TIP.get() as *mut _);
+    if !tip.0.is_null() {
+        unsafe { SendMessageW(tip, TTM_UPDATE, None, None) };
+    }
+}
+
 /// Answers TTN_GETDISPINFOW with the control's name, then its shortcut key if any.
-pub fn describe(info: &mut NMTTDISPINFOW, keys: impl Fn(u16) -> &'static str) {
+pub fn describe(info: &mut NMTTDISPINFOW, keys: impl Fn(u16) -> &'static str, more: Option<String>) {
     let control = HWND(info.hdr.idFrom as *mut _);
     let mut buffer = [0u16; 512];
     let length = unsafe { GetWindowTextW(control, &mut buffer) }.max(0) as usize;
@@ -77,6 +85,9 @@ pub fn describe(info: &mut NMTTDISPINFOW, keys: impl Fn(u16) -> &'static str) {
     let keys = keys(unsafe { GetDlgCtrlID(control) } as u16);
     if !keys.is_empty() {
         text.extend(format!("  ({keys})").encode_utf16());
+    }
+    if let Some(more) = more {
+        text.extend(format!("\n{more}").encode_utf16());
     }
     text.push(0);
     TEXT.with_borrow_mut(|kept| {

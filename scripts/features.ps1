@@ -132,6 +132,15 @@ function TooltipShown {
     }
     $false
 }
+function TooltipText {
+    $h = [IntPtr]::Zero
+    while (($h = [U]::FindWindowEx([IntPtr]::Zero, $h, 'tooltips_class32', [NullString]::Value)) -ne [IntPtr]::Zero) {
+        $id = [uint32]0
+        [U]::GetWindowThreadProcessId($h, [ref]$id) | Out-Null
+        if ($id -eq $script:p.Id -and [U]::IsWindowVisible($h)) { return TextOf $h }
+    }
+    ''
+}
 function EditMenu($label) {
     [U]::PostMessage($script:address, 0x7B, $script:address, [IntPtr](-1)) | Out-Null
     Start-Sleep -Seconds 2
@@ -164,6 +173,14 @@ $at = Center (Named 'Reload')[0].Handle
 Start-Sleep -Seconds 2
 Check (TooltipShown) 'hovering a button shows a tooltip'
 Capture 'tooltip'
+
+$at = Center (Named 'Test page')[0].Handle
+[U]::SetCursorPos($at[0] - 2, $at[1]) | Out-Null
+[U]::SetCursorPos($at[0], $at[1]) | Out-Null
+Start-Sleep -Seconds 4
+$tip = TooltipText
+Check ($tip -match 'Memory: [1-9]\d* MB') "hovering a tab shows how much memory it uses ($($tip -replace '\s+', ' '))"
+Capture 'tab-memory'
 
 Keys '^t'
 Check (-not [U]::IsWindowVisible($search)) 'the new tab page has no search box'

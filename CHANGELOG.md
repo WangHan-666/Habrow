@@ -7,6 +7,7 @@ All notable changes to Habrow are documented here. The format follows
 
 ### Added
 
+- Resting the mouse on a tab shows how much memory its page uses.
 - Permission prompts. A page gets the camera, the microphone, the location, notifications, the
   clipboard, automatic downloads, sensors, fonts, MIDI devices, files, window control or autoplay
   only after an answer of "Allow once" or "Always allow on this site". An answer that is kept is

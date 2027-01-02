@@ -502,7 +502,10 @@ pub(super) extern "system" fn window_proc(
             let header = unsafe { &*(lparam.0 as *const NMHDR) };
             if header.code == TTN_GETDISPINFOW {
                 // SAFETY: TTN_GETDISPINFOW carries a writable NMTTDISPINFOW.
-                tips::describe(unsafe { &mut *(lparam.0 as *mut NMTTDISPINFOW) }, key_hint);
+                let info = unsafe { &mut *(lparam.0 as *mut NMTTDISPINFOW) };
+                let control = HWND(info.hdr.idFrom as *mut _);
+                let memory = with(|app| app.memory_line(control)).flatten();
+                tips::describe(info, key_hint, memory);
             } else if header.code == NM_CUSTOMDRAW {
                 // SAFETY: NM_CUSTOMDRAW from a button carries an NMCUSTOMDRAW.
                 let draw = unsafe { &*(lparam.0 as *const NMCUSTOMDRAW) };

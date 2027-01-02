@@ -10,6 +10,7 @@ mod drag;
 mod history;
 pub(crate) mod log;
 mod media;
+mod memory;
 mod menu;
 mod pages;
 mod permissions;

@@ -13,6 +13,7 @@ a crate of their own, `core`, which has no dependency on Windows and is tested w
 
 - Tabs: reorder, pin, duplicate, mute, close others, reopen the tab closed last, and drag a tab
   into another window or out into a window of its own.
+- Resting the mouse on a tab shows how much memory its page uses.
 - Full screen (F11, and pages that ask for it), zoom per tab, and an address bar that marks
   encrypted pages and says "Not secure" on pages that are not.
 - Address bar suggestions from visited pages and from the bookmarks bar. Nothing typed is sent
