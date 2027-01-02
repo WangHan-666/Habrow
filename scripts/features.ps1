@@ -187,7 +187,6 @@ if ($script:p.HasExited) {
     $why = 'exit code 0x{0:X8}; ' -f $script:p.ExitCode
     $why += (Get-WinEvent -FilterHashtable @{ LogName = 'Application'; Id = 1000 } -MaxEvents 1 -ErrorAction SilentlyContinue).Message
 }
-Write-Output "TRACE $((Get-Content (Join-Path $env:TEMP 'habrow-trace.txt') -ErrorAction SilentlyContinue | Select-Object -Last 40) -join ' | ')"
 Check (-not $script:p.HasExited) "and the browser keeps running ($($why -replace '\s+', ' '))"
 
 Keys '^t'
