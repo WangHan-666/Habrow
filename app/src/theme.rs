@@ -415,6 +415,22 @@ fn round(dc: HDC, r: RECT, radius: i32, rgb: u32, bottom: bool) {
     }
 }
 
+/// The curve at the foot of the tab in front: a square beside its edge at `x`, on the
+/// side `side` points to, in the toolbar's colour with a quarter circle of the strip cut out.
+fn flare(dc: HDC, x: i32, bottom: i32, size: i32, side: i32, c: Palette) {
+    let far = x + side * size;
+    let square = RECT { left: x.min(far), top: bottom - size, right: x.max(far), bottom };
+    fill(dc, square, c.bar);
+    let circle = RECT { left: far - size, top: bottom - 2 * size, right: far + size, bottom };
+    // SAFETY: the clip is set on a saved state of the context, which is restored at once.
+    unsafe {
+        let saved = SaveDC(dc);
+        IntersectClipRect(dc, square.left, square.top, square.right, square.bottom);
+        round(dc, circle, size, c.strip, true);
+        let _ = RestoreDC(dc, saved);
+    }
+}
+
 fn text(dc: HDC, value: &str, mut area: RECT, font: HFONT, rgb: u32, format: DRAW_TEXT_FORMAT) {
     let mut wide: Vec<u16> = value.encode_utf16().collect();
     if wide.is_empty() {
@@ -469,32 +485,57 @@ pub fn draw_button(draw: &NMCUSTOMDRAW) -> bool {
                 fill(dc, r, c.strip);
                 let key = draw.hdr.hwndFrom.0 as isize;
                 let hovered = p.hover.contains(&key);
-                // The title and close buttons together form one floating pill.
-                let mut shape = RECT { left: r.left + px(3), right: r.right - px(3), ..r };
-                match look.role {
-                    Role::TabClose { .. } => shape.left = r.left - px(12),
-                    Role::Tab { pinned: false, .. } => shape.right = r.right + px(12),
-                    _ => {}
+                // The title and close buttons are drawn as one tab. The one in front runs into
+                // the toolbar below it; one under the mouse floats above it.
+                let closing = matches!(look.role, Role::TabClose { .. });
+                let pinned = matches!(look.role, Role::Tab { pinned: true, .. });
+                let edge = px(if active { 8 } else { 4 });
+                let mut shape = RECT {
+                    left: if closing { r.left - px(12) } else { r.left + edge },
+                    right: if closing || pinned { r.right - edge } else { r.right + px(12) },
+                    ..r
+                };
+                if active {
+                    round(dc, shape, px(10), c.bar, false);
+                    let foot = px(8);
+                    if !closing {
+                        flare(dc, shape.left, r.bottom, foot, -1, c);
+                    }
+                    if closing || pinned {
+                        flare(dc, shape.right, r.bottom, foot, 1, c);
+                    }
+                } else if hovered || focused {
+                    shape.top += px(1);
+                    shape.bottom -= px(5);
+                    round(dc, shape, px(8), c.hover, true);
                 }
-                if active || hovered || focused {
-                    round(dc, shape, px(9), if active { c.bar } else { c.hover }, true);
-                }
+                // What a tab holds sits a little above the middle, clear of the toolbar.
+                let face = RECT { bottom: r.bottom - px(3), ..r };
                 let line = || {
                     let x = r.right - 1;
                     fill(
                         dc,
-                        RECT { left: x, top: r.top + px(9), right: r.right, bottom: r.bottom - px(9) },
+                        RECT { left: x, top: r.top + px(9), right: r.right, bottom: r.bottom - px(12) },
                         c.faint,
                     );
                 };
                 match look.role {
                     Role::TabClose { divider, .. } => {
+                        // Clear of the tab's edge and foot.
+                        let cross = RECT { right: face.right - px(6), ..face };
                         if hot || down || focused {
-                            round(dc, inset(r, px(6)), px(9), c.pressed, true);
+                            let middle = ((cross.left + cross.right) / 2, (cross.top + cross.bottom) / 2);
+                            let dot = RECT {
+                                left: middle.0 - px(10),
+                                top: middle.1 - px(10),
+                                right: middle.0 + px(10),
+                                bottom: middle.1 + px(10),
+                            };
+                            round(dc, dot, px(10), c.pressed, true);
                         }
                         // Shown on the active tab and the one under the mouse.
                         if active || hovered || focused {
-                            text(dc, glyph::CLOSE, r, p.fonts.small_icon, c.muted, center);
+                            text(dc, glyph::CLOSE, cross, p.fonts.small_icon, c.muted, center);
                         }
                         if divider {
                             line();
@@ -509,7 +550,8 @@ pub fn draw_button(draw: &NMCUSTOMDRAW) -> bool {
                         };
                         let site = p.icons.get(&(draw.hdr.hwndFrom.0 as isize)).filter(|_| !settings);
                         let fallback = if settings { glyph::SETTINGS } else { glyph::GLOBE };
-                        let middle = (r.top + r.bottom) / 2;
+                        let middle = (face.top + face.bottom) / 2;
+                        let sounding = if matches!(sound, Sound::Playing) { c.accent } else { ink };
                         let square = |left: i32| RECT {
                             left,
                             top: middle - px(8),
@@ -523,23 +565,23 @@ pub fn draw_button(draw: &NMCUSTOMDRAW) -> bool {
                         if pinned {
                             let area = square((r.left + r.right) / 2 - px(8));
                             match speaker {
-                                Some(icon) => text(dc, icon, r, p.fonts.icon, ink, center),
+                                Some(icon) => text(dc, icon, face, p.fonts.icon, sounding, center),
                                 None => draw_site(area),
                             }
                             if divider {
                                 line();
                             }
                         } else {
-                            let mut label = RECT { left: r.left + px(12), ..r };
+                            let mut label = RECT { left: r.left + px(18), ..face };
                             // A very narrow tab keeps its room for the title.
                             if r.right - r.left > px(56) {
-                                draw_site(square(r.left + px(12)));
-                                label.left = r.left + px(36);
+                                draw_site(square(r.left + px(18)));
+                                label.left = r.left + px(42);
                             }
                             // The sound icon sits next to the site icon.
                             if let Some(icon) = speaker {
                                 let area = square(label.left);
-                                text(dc, icon, area, p.fonts.icon, ink, center);
+                                text(dc, icon, area, p.fonts.icon, sounding, center);
                                 label.left = area.right + px(6);
                             }
                             text(dc, &look.text, label, p.fonts.ui, ink, DT_LEFT | DT_END_ELLIPSIS);

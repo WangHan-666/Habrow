@@ -82,7 +82,8 @@ impl App {
         let tab_width = (space / count).min(px(TAB_WIDTH)).max(px(CLOSE_WIDTH + 8));
         let close = px(CLOSE_WIDTH);
         let top = px(6);
-        let tall = strip - top - px(5);
+        // Down to the toolbar, which the tab in front runs into.
+        let tall = strip - top;
         let mut x = px(8);
         for tab in &self.tabs {
             let _ = unsafe { ShowWindow(tab.close, if tab.pinned { SW_HIDE } else { SW_SHOW }) };
@@ -95,7 +96,7 @@ impl App {
                 x += tab_width;
             }
         }
-        place(self.new_tab, x + px(4), top + (tall - px(28)) / 2, px(28), px(28));
+        place(self.new_tab, x + px(4), top + (tall - px(33)) / 2, px(28), px(28));
 
         let y = strip + px(7);
         let size = px(32);
