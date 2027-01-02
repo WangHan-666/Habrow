@@ -18,6 +18,7 @@ use windows::{
 pub mod glyph {
     pub const HISTORY: &str = "\u{E81C}";
     pub const LAUNCH: &str = "\u{E8A7}";
+    pub const FOLDER_OPEN: &str = "\u{E838}";
     pub const APPEARANCE: &str = "\u{E790}";
     pub const SPEED: &str = "\u{EC4A}";
     pub const GLOBE: &str = "\u{E774}";
@@ -986,7 +987,7 @@ fn file_entry(dc: HDC, p: &Paint, mut area: RECT, end: i32, icon: isize, label: 
     }
     if percent.is_none() {
         let first = end - px(FILE_EDGE) - px(3 * FILE_BUTTON);
-        for (i, button) in [glyph::LAUNCH, glyph::FOLDER, glyph::DELETE].into_iter().enumerate() {
+        for (i, button) in [glyph::LAUNCH, glyph::FOLDER_OPEN, glyph::DELETE].into_iter().enumerate() {
             let left = first + px(FILE_BUTTON) * i as i32;
             let spot = RECT { left, right: left + px(FILE_BUTTON), ..area };
             text(dc, button, spot, p.fonts.icon, c.muted, DT_CENTER);
