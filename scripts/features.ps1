@@ -647,12 +647,17 @@ Section 'keys' {
     Keys '^w'
     # The window buttons, clicked with the mouse.
     Add-Type -Namespace W -Name Win -MemberDefinition '[System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool IsZoomed(System.IntPtr w); [System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool IsIconic(System.IntPtr w); [System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool ShowWindow(System.IntPtr w, int how);'
-    function Click-Named($name) { $at = Center (Named $name)[0].Handle; Click $at[0] $at[1] }
+    function Caption-State { "zoomed $([W.Win]::IsZoomed($script:window)); buttons $(@(Buttons $script:window | Where-Object { $_.Text -in 'Minimize', 'Maximize', 'Restore', 'Close' } | ForEach-Object { "$($_.Text)=$($_.Visible)" }) -join ' ')" }
+    function Click-Named($name) {
+        $found = @(Named $name)
+        if (-not $found) { Check $false "the $name button is there ($(Caption-State))"; return }
+        $at = Center $found[0].Handle; Click $at[0] $at[1]
+    }
     $was = [W.Win]::IsZoomed($script:window)
     Click-Named $(if ($was) { 'Restore' } else { 'Maximize' })
-    Check ([W.Win]::IsZoomed($script:window) -ne $was) 'the maximize button changes the window size'
+    Check ([W.Win]::IsZoomed($script:window) -ne $was) "the maximize button changes the window size ($(Caption-State))"
     Click-Named $(if ($was) { 'Maximize' } else { 'Restore' })
-    Check ([W.Win]::IsZoomed($script:window) -eq $was) 'and changes it back'
+    Check ([W.Win]::IsZoomed($script:window) -eq $was) "and changes it back ($(Caption-State))"
     Click-Named 'Minimize'
     Check ([W.Win]::IsIconic($script:window)) 'the minimize button minimizes'
     [W.Win]::ShowWindow($script:window, 9) | Out-Null
