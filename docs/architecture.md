@@ -161,7 +161,7 @@ return `None`, so that nothing the user does meanwhile has any effect. The rule 
   `with` afterwards.
 - When the need for a dialog is discovered while the state is borrowed, the command posts itself
   to the window with `PostMessageW` and returns; the posted message arrives in `run_command`.
-  `OPEN_CAUTION_FILE`, `DNS_TEMPLATE` and `session::STARTUP_ADD` work this way. They post to the
+  `OPEN_PROGRAM_FILE`, `DNS_TEMPLATE` and `session::STARTUP_ADD` work this way. They post to the
   window directly because the helper `post` needs the state to find the window.
 - The same holds for `SendMessageTimeoutW` to another window, which can message us while it waits:
   `drag::send` and `drag::detach` run outside `with`, and a tab received from another window is

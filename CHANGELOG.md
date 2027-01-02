@@ -7,6 +7,8 @@ All notable changes to Habrow are documented here. The format follows
 
 ### Added
 
+- Downloads show the icon Windows has for each file, with buttons to open it, show it in its
+  folder and delete it. A click opens the file; only programs are asked about first.
 - Downloads show the kind of file, its size and where it came from, in the menu and on their page.
 - "Force dark mode on this site" in the menu, kept per site.
 - "Open this site as an app" in the menu: a window of its own and a desktop shortcut.

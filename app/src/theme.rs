@@ -9,7 +9,7 @@ use windows::{
         Foundation::*,
         Graphics::{Dwm::*, Gdi::*, GdiPlus::*},
         System::{Com::IStream, Registry::*},
-        UI::{Controls::*, Input::KeyboardAndMouse::GetFocus},
+        UI::{Controls::*, Input::KeyboardAndMouse::GetFocus, WindowsAndMessaging::*},
     },
     core::{GUID, HSTRING, w},
 };
@@ -17,6 +17,7 @@ use windows::{
 /// Segoe MDL2 Assets code points, present on Windows 10 and 11.
 pub mod glyph {
     pub const HISTORY: &str = "\u{E81C}";
+    pub const LAUNCH: &str = "\u{E8A7}";
     pub const APPEARANCE: &str = "\u{E790}";
     pub const SPEED: &str = "\u{EC4A}";
     pub const GLOBE: &str = "\u{E774}";
@@ -142,7 +143,7 @@ pub enum Role {
     },
     /// A downloaded file in the drop-down menu.
     FileItem {
-        icon: &'static str,
+        icon: isize,
         percent: Option<u8>,
     },
     MenuItem {
@@ -195,7 +196,7 @@ pub enum Row {
     Choice(bool),
     Link,
     /// A downloaded file, with how far it is while under way.
-    File(&'static str, Option<u8>),
+    File(isize, Option<u8>),
     /// Text only. A tab splits it into two columns.
     Info,
 }
@@ -710,8 +711,7 @@ pub fn draw_button(draw: &NMCUSTOMDRAW) -> bool {
                 }
                 let area = RECT { left: r.left + px(20), right: r.right - px(20), ..r };
                 if let Row::File(icon, percent) = kind {
-                    file_entry(dc, p, RECT { right: area.right - px(28), ..area }, icon, &look.text, percent);
-                    text(dc, glyph::FORWARD, area, p.fonts.small_icon, c.muted, DT_RIGHT);
+                    file_entry(dc, p, area, r.right, icon, &look.text, percent);
                     return true;
                 }
                 let (label, value) = look.text.split_once('\t').unwrap_or((&look.text, ""));
@@ -761,8 +761,8 @@ pub fn draw_button(draw: &NMCUSTOMDRAW) -> bool {
                     let shape = RECT { left: r.left + px(5), right: r.right - px(5), ..r };
                     round(dc, shape, px(8), c.hover, true);
                 }
-                let area = RECT { left: r.left + px(12), right: r.right - px(16), ..r };
-                file_entry(dc, p, area, icon, &look.text, percent);
+                let area = RECT { left: r.left + px(12), right: r.right - px(14), ..r };
+                file_entry(dc, p, area, r.right, icon, &look.text, percent);
             }
             Role::MenuItem { icon, hint } => {
                 fill(dc, r, c.card);
@@ -929,15 +929,70 @@ pub fn paint_dialog(dc: HDC, client: RECT, fields: &[RECT], typing: Option<usize
 }
 
 /// Background, border and separators of the drop-down menu.
-/// A file's kind in a tinted square, then its name over what is known about it (the two
-/// are split by a tab in `label`), and a bar while it is still arriving.
-fn file_entry(dc: HDC, p: &Paint, area: RECT, icon: &str, label: &str, percent: Option<u8>) {
+/// The buttons drawn at the end of a finished download, and what a click there means.
+#[derive(Clone, Copy, Default, PartialEq)]
+pub enum FileHit {
+    /// Anywhere else on the entry opens the file as well.
+    #[default]
+    Open,
+    Show,
+    Delete,
+}
+
+/// Width of one button, and the room to the right of the last one, at 96 DPI.
+const FILE_BUTTON: i32 = 36;
+const FILE_EDGE: i32 = 14;
+
+/// Which of a download's buttons the mouse is on. From the keyboard, with the mouse
+/// elsewhere, it is `Open`.
+pub fn file_hit(control: HWND) -> FileHit {
+    let dpi = PAINT.with_borrow(|p| p.dpi);
+    let px = |v: i32| v * dpi / 96;
+    let (mut at, mut area) = (POINT::default(), RECT::default());
+    // SAFETY: both calls fill the structures they are given, for any window handle.
+    let found = unsafe {
+        GetCursorPos(&mut at).is_ok()
+            && ScreenToClient(control, &mut at).as_bool()
+            && GetClientRect(control, &mut area).is_ok()
+    };
+    if !found || at.x < 0 || at.x >= area.right || at.y < 0 || at.y >= area.bottom {
+        return FileHit::Open;
+    }
+    match area.right - px(FILE_EDGE) - at.x {
+        from_end if (0..px(FILE_BUTTON)).contains(&from_end) => FileHit::Delete,
+        from_end if (px(FILE_BUTTON)..px(2 * FILE_BUTTON)).contains(&from_end) => FileHit::Show,
+        _ => FileHit::Open,
+    }
+}
+
+/// A file's own icon, then its name over what is known about it (the two are split by a
+/// tab in `label`). While it is still arriving there is a bar; afterwards there are
+/// buttons to open it, show it in its folder and delete it, ending at `end`.
+fn file_entry(dc: HDC, p: &Paint, mut area: RECT, end: i32, icon: isize, label: &str, percent: Option<u8>) {
     let (c, px) = (p.palette, |v: i32| v * p.dpi / 96);
     let middle = (area.top + area.bottom) / 2;
     let square =
         RECT { left: area.left, top: middle - px(18), right: area.left + px(36), bottom: middle + px(18) };
-    round(dc, square, px(8), c.tint, true);
-    text(dc, icon, square, p.fonts.icon, c.accent, DT_CENTER);
+    // SAFETY: the icon is one Windows gave out and is kept while the process runs.
+    let drawn = icon != 0
+        && unsafe {
+            let icon = HICON(icon as *mut _);
+            let (x, y) = (square.left + px(2), square.top + px(2));
+            DrawIconEx(dc, x, y, icon, px(32), px(32), 0, None, DI_NORMAL).is_ok()
+        };
+    if !drawn {
+        round(dc, square, px(8), c.tint, true);
+        text(dc, glyph::OPEN, square, p.fonts.icon, c.accent, DT_CENTER);
+    }
+    if percent.is_none() {
+        let first = end - px(FILE_EDGE) - px(3 * FILE_BUTTON);
+        for (i, button) in [glyph::LAUNCH, glyph::FOLDER, glyph::DELETE].into_iter().enumerate() {
+            let left = first + px(FILE_BUTTON) * i as i32;
+            let spot = RECT { left, right: left + px(FILE_BUTTON), ..area };
+            text(dc, button, spot, p.fonts.icon, c.muted, DT_CENTER);
+        }
+        area.right = first - px(6);
+    }
     let (name, detail) = label.split_once('\t').unwrap_or((label, ""));
     let left = square.right + px(12);
     let lift = if percent.is_some() { px(4) } else { 0 };

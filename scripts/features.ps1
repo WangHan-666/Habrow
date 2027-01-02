@@ -255,6 +255,14 @@ Press (Named 'Downloads')[0].Handle
 Choose 'Show all downloads'
 Check ((Named 'habrow-data.bin*').Count -eq 1) 'downloads page lists the file'
 Capture 'downloads-page'
+$entry = (Named 'habrow-data.bin*')[0].Handle
+$area = New-Object U+RECT
+[U]::GetWindowRect($entry, [ref]$area) | Out-Null
+Click ($area.Right - 30) ([int](($area.Top + $area.Bottom) / 2))
+Start-Sleep -Seconds 3
+Check (-not (Test-Path "$downloads/habrow-data.bin")) 'the delete button moves the file away'
+Check ((Named 'habrow-data.bin*').Count -eq 0) 'and takes it off the list'
+Capture 'downloads-empty'
 
 # A program keeps WebView2's warning panel, which must not survive a minimize.
 Keys '^t'

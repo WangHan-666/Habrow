@@ -30,7 +30,7 @@ pub enum Entry {
     /// A downloaded file: taller, with a second line under its name.
     File {
         id: u16,
-        icon: &'static str,
+        icon: isize,
         name: String,
         detail: String,
         percent: Option<u8>,
@@ -146,7 +146,7 @@ pub fn show(owner: HWND, at: POINT, right: bool, target: HWND, entries: &[Entry]
                     (id, label.clone(), label.clone(), Role::MenuItem { icon, hint })
                 }
                 Entry::File { id, icon, name, detail, percent } => {
-                    let role = Role::FileItem { icon, percent: *percent };
+                    let role = Role::FileItem { icon: *icon, percent: *percent };
                     (id, format!("{name}  {detail}"), format!("{name}\t{detail}"), role)
                 }
             };
@@ -178,6 +178,15 @@ pub fn show(owner: HWND, at: POINT, right: bool, target: HWND, entries: &[Entry]
     }
 }
 
+thread_local! {
+    static HIT: std::cell::Cell<theme::FileHit> = std::cell::Cell::default();
+}
+
+/// Where on the chosen entry the click was.
+pub fn hit() -> theme::FileHit {
+    HIT.get()
+}
+
 pub fn close() {
     if let Some(window) = window() {
         let _ = unsafe { DestroyWindow(window) };
@@ -188,6 +197,8 @@ extern "system" fn menu_proc(window: HWND, message: u32, wparam: WPARAM, lparam:
     match message {
         WM_COMMAND if (wparam.0 >> 16) as u32 == BN_CLICKED => {
             let id = wparam.0 as u16;
+            // Read while the entry is still there: a download has buttons of its own.
+            HIT.set(theme::file_hit(HWND(lparam.0 as *mut _)));
             let chosen = OPEN.with_borrow(|o| o.as_ref().map(|o| (o.owner, o.target)));
             close();
             // Escape arrives as IDCANCEL.

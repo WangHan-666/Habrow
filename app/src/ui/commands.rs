@@ -6,9 +6,10 @@ use super::{
 };
 use windows::Win32::UI::Shell::SHCreateMemStream;
 
-/// Posted by `actions::ask_open`: a file that may contain programs is to be opened, which
-/// asks first. A command, so that the question is asked while the state is not borrowed.
-pub(super) const OPEN_CAUTION_FILE: u16 = 211;
+/// Posted by `actions::open_download`: a program is to be opened, which asks first. A command, so that the question is asked while the state is not borrowed.
+pub(super) const OPEN_PROGRAM_FILE: u16 = 211;
+/// Posted by `actions::download_action`: delete the picked download.
+pub(super) const DELETE_DOWNLOAD: u16 = 198;
 /// Asks for the address of a custom DNS server; see `dns_server`.
 const DNS_TEMPLATE: u16 = 215;
 use window::{below, confirm_clear};
@@ -139,7 +140,7 @@ impl App {
                     self.edit_history(|h| h.visits.retain(|v| v.time != time || v.url != url));
                 }
             }
-            FILE_OPEN..=FILE_FORGET => self.download_action(command, self.picked_file),
+            FILE_OPEN..=FILE_FORGET | FILE_DELETE => self.download_action(command, self.picked_file),
             TAB_RELOAD | TAB_DUPLICATE | TAB_PIN | TAB_MUTE | TAB_CLOSE_OTHERS | TAB_CLOSE => {
                 // From the keyboard there is no target: use the active tab.
                 let index = self.tab_index(control).unwrap_or(self.active);
@@ -489,7 +490,13 @@ pub(super) fn run_command(window: HWND, id: u16, control: HWND) {
         DOWNLOAD_ROW => {
             let entries = with(|app| {
                 app.picked_file = app.row_key(control)?;
-                (app.picked_file < app.files.len()).then(|| app.download_menu(app.picked_file))
+                let file = app.files.get(app.picked_file)?;
+                // While it is arriving, a click offers to pause or cancel it.
+                if file.unfinished() {
+                    return Some(app.download_menu(app.picked_file));
+                }
+                app.download_click(theme::file_hit(control), app.picked_file);
+                None
             });
             if let Some(Some(entries)) = entries {
                 menu::show(window, below(control), true, control, &entries);
@@ -503,12 +510,13 @@ pub(super) fn run_command(window: HWND, id: u16, control: HWND) {
                 let index = shown.and_then(|path| app.files.iter().position(|d| d.path == path));
                 if let Some(index) = index.filter(|&i| !app.files[i].unfinished()) {
                     app.picked_file = index;
-                    app.open_download(index);
+                    app.download_click(menu::hit(), index);
                 }
             });
         }
         adblock::ADBLOCK_CLEAR_RULES => adblock::confirm_clear_rules(window),
-        OPEN_CAUTION_FILE => {
+        DELETE_DOWNLOAD => actions::delete_file(window),
+        OPEN_PROGRAM_FILE => {
             let index = with(|app| app.picked_file).unwrap_or_default();
             actions::confirm_open_file(window, index);
         }
@@ -619,6 +627,9 @@ pub(super) fn context_menu(window: HWND, control: HWND, lparam: LPARAM) {
                 item(EDIT_SHORTCUT, glyph::PIN, "Edit…", ""),
                 item(REMOVE_SHORTCUT, glyph::CLOSE, "Remove", ""),
             ])
+        } else if app.page_controls.iter().any(|c| c.0 == control && c.1 == DOWNLOAD_ROW) {
+            app.picked_file = app.row_key(control)?;
+            (app.picked_file < app.files.len()).then(|| app.download_menu(app.picked_file))
         } else if app.page_controls.iter().any(|c| c.0 == control && c.1 == HISTORY_ROW) {
             Some(vec![item(DELETE_VISIT, glyph::CLOSE, "Delete from history", "")])
         } else if app.page_controls.iter().any(|c| c.0 == control && c.1 == BOOKMARK_ROW) {

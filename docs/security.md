@@ -129,10 +129,11 @@ host in ASCII), so a look-alike domain is shown as it was typed.
 Every download is made by WebView2. Habrow takes a download away from WebView2's own panel only
 when the file cannot run code (`classify` says `Safe` or `Caution`) *and* it lies directly in
 your Downloads folder (`in_folder`; `Downloads2` or a subfolder does not count). Everything else
-keeps WebView2's panel and its warnings. Habrow never opens a file that Windows runs or installs
-(`Dangerous`, 88 extensions, disk images included): its menu offers "Show in folder", not "Open
-file". A file that may contain programs (`Caution`, 14 extensions such as `zip`, `rar` or `html`)
-is opened only after "Yes" in a message box whose default answer is "No". The classification
+keeps WebView2's panel and its warnings. A finished download opens on a click. A file that
+Windows runs or installs (`Dangerous`, 88 extensions, disk images included) is opened only after
+"Yes" in a message box whose default answer is "No", and Windows may then ask as well; other
+files, archives among them, open at once. Deleting a download moves the file to the Recycle Bin,
+and where there is none Windows asks first. The classification
 looks at the file name only, ignores trailing dots and spaces as Windows does, and is not fooled
 by a right-to-left mark or a Cyrillic letter in the extension; names are shown with such
 characters removed (`display_name`). A download that is still being written cannot be opened

@@ -140,6 +140,7 @@ const FILE_PAUSE: u16 = 176;
 const FILE_RESUME: u16 = 177;
 const FILE_CANCEL: u16 = 178;
 const FILE_FORGET: u16 = 179;
+const FILE_DELETE: u16 = 197;
 const DNS_WITH: u16 = 180;
 /// The five newest downloads in the toolbar menu.
 const RECENT_FILE: u16 = 190;
