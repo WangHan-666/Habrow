@@ -744,6 +744,10 @@ Section 'site' {
 
     Start-Browser "--app=$base/light.html"
     Check ((Named 'Reload').Count -eq 0 -and (Named 'New tab').Count -eq 0) 'an app window has no tabs or toolbar'
+    $text = New-Object System.Text.StringBuilder 300
+    [U]::GetWindowText($script:window, $text, 300) | Out-Null
+    $script:p.Refresh()
+    Write-Output "APPSTATE exited=$($script:p.HasExited) code=$(if ($script:p.HasExited) { '{0:X8}' -f $script:p.ExitCode }) first=$($script:window) now=$($script:p.MainWindowHandle) text='$text' main='$($script:p.MainWindowTitle)' buttons=$(@(Buttons $script:window | Where-Object Visible).Text -join ',')"
     Check ((Title $script:p) -eq 'Light site') "its title is the page's ($(Title $script:p))"
     Keys '^t'
     Check ((Named 'Light site').Count -le 1 -and (Title $script:p) -eq 'Light site') 'Ctrl+T does nothing there'
